@@ -6,6 +6,10 @@ const db = require('../models');
 // T021 — limite da galeria de fotos de perfil (grid de até N no mobile/web).
 const MAX_PROFILE_PHOTOS = 6;
 
+// Remove do Cloudinary a foto tirada da galeria (só URLs do Cloudinary).
+// Trocável nos testes via userController.__setDestroyMedia.
+let destroyMedia = (url) => require('../services/viewOnce').defaultDestroyMedia(url);
+
 /**
  * T021 — normaliza a lista ordenada de fotos do perfil.
  *
@@ -232,12 +236,46 @@ const atualizarPerfil = async (req, res) => {
     if (bio !== undefined) camposParaAtualizar.bio = bio;
     if (status_relacionamento !== undefined) camposParaAtualizar.status_relacionamento = status_relacionamento;
 
+    // T021 — galeria ordenada de fotos: a lista enviada define a ordem exibida
+    // no Card de Descoberta e a posição 0 é a foto principal (foto_url).
+    // (Este bloco tinha sumido num merge: o web/mobile enviavam só
+    // { photos, foto_url }, caíam no 400 abaixo e apagar/adicionar foto falhava.)
+    let fotosRemovidas = [];
+    if (photos !== undefined) {
+      const fotos = normalizePhotos(photos);
+      if (fotos === null) {
+        return res.status(400).json({ error: "photos precisa ser uma lista de URLs de imagem." });
+      }
+      const usuario = await db.User.findByPk(userId, { attributes: ['photos', 'foto_url'] });
+      const anteriores = normalizePhotos(usuario && usuario.photos) || [];
+      fotosRemovidas = anteriores.filter((url) => !fotos.includes(url));
+      camposParaAtualizar.photos = fotos;
+      camposParaAtualizar.foto_url = fotos[0] || null;
+    } else if (foto_url !== undefined) {
+      // Compatibilidade com clientes antigos (T020) que só enviam foto_url:
+      // a galeria acompanha, mantendo o invariante foto_url === photos[0].
+      camposParaAtualizar.foto_url = foto_url;
+      const usuario = await db.User.findByPk(userId, { attributes: ['photos'] });
+      const fotosAtuais = normalizePhotos(usuario && usuario.photos) || [];
+      camposParaAtualizar.photos = foto_url
+        ? [foto_url, ...fotosAtuais.filter((url) => url !== foto_url)]
+        : [];
+    }
+
     if (Object.keys(camposParaAtualizar).length === 0) {
       return res.status(400).json({ error: "Nenhum campo válido enviado para atualização." });
     }
 
     const [updated] = await db.User.update(camposParaAtualizar, { where: { id: userId } });
     if (!updated) return res.status(404).json({ error: "Usuário não encontrado." });
+
+    // Foto tirada da galeria: apaga do Cloudinary em segundo plano. Se falhar
+    // (ou não achar o public_id), o perfil já foi atualizado do mesmo jeito.
+    fotosRemovidas.forEach((url) => {
+      Promise.resolve()
+        .then(() => destroyMedia(url))
+        .catch((err) => console.warn('[fotos] Não apagou do Cloudinary:', url, err && err.message));
+    });
 
     const userAtualizado = await db.User.findByPk(userId, {
       attributes: { exclude: ['password_hash'] }
@@ -496,5 +534,7 @@ module.exports = {
   atualizarPerfil,
   atualizarModoDiscreto,
   deleteAccount,
-  exportUserData
+  exportUserData,
+  // Só para testes: troca a remoção no Cloudinary.
+  __setDestroyMedia: (fn) => { destroyMedia = fn; },
 };
