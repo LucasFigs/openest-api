@@ -19,11 +19,19 @@ const eventRoutes = require('./routes/eventroutes');
 const { setupSocket } = require("./socket"); // T045 — eventos de chat em tempo real
 
 
+const { corsOptions, privateNetworkAccess } = require("./config/cors");
+
 const app = express();
+
+// Atrás de túnel reverso (Cloudflare Tunnel / ngrok): usa o IP real do
+// cliente (X-Forwarded-For) no rate limit e o protocolo https do túnel.
+app.set("trust proxy", 1);
 
 // SEGURANÇA E CONFIGURAÇÕES
 app.use(helmet());
-app.use(cors());
+// PNA antes do cors(): o preflight é respondido (e encerrado) pelo cors().
+app.use(privateNetworkAccess);
+app.use(cors(corsOptions));
 app.use(express.json());
 app.use('/api/events', eventRoutes);
 
@@ -82,7 +90,8 @@ const limiter = rateLimit({
 const server = http.createServer(app); // Cria o servidor HTTP para o Socket
 const io = new Server(server, {
   cors: {
-    origin: "*",
+    origin: corsOptions.origin,
+    credentials: true,
     methods: ["GET", "POST"],
   },
 });
