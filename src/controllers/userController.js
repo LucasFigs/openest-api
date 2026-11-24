@@ -61,7 +61,11 @@ const register = async (req, res) => {
 
 const login = async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { email, password } = req.body || {};
+    // Formulário vazio/incompleto é erro do cliente (antes virava 500 no Sequelize).
+    if (typeof email !== 'string' || !email.trim() || typeof password !== 'string' || !password) {
+      return res.status(400).json({ message: "Informe e-mail e senha." });
+    }
     const user = await db.User.findOne({ where: { email } });
     if (!user) return res.status(401).json({ message: "E-mail ou senha incorretos." });
     if (user.is_banned) return res.status(403).json({ message: "Acesso negado. Sua conta foi banida por violação das nossas diretrizes." });
