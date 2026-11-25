@@ -1,14 +1,40 @@
 const { Report, User } = require('../models');
 const { Op } = require('sequelize');
 
+// Ids de usuário são UUID (comparar com parseInt nunca batia).
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_REASON = 255;
+const MAX_DESCRIPTION = 1000;
+
+// O id da denúncia é inteiro; qualquer outra coisa é "não encontrada" (404),
+// e não um erro do Postgres (500).
+const reportPorId = (id) => (/^\d+$/.test(String(id)) ? Report.findByPk(id) : Promise.resolve(null));
+
 exports.createReport = async (req, res) => {
   try {
-    const { reported_id, reason, description } = req.body;
+    const body = req.body || {};
+    const reported_id = String(body.reported_id || '').trim();
+    const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, MAX_REASON) : '';
+    const description = typeof body.description === 'string'
+      ? body.description.trim().slice(0, MAX_DESCRIPTION) || null
+      : null;
     const reporter_id = req.user.id; // ID do usuário logado vindo do middleware auth
 
+    if (!UUID_RE.test(reported_id)) {
+      return res.status(400).json({ error: "Perfil denunciado inválido." });
+    }
+    if (!reason) {
+      return res.status(400).json({ error: "Selecione um motivo para a denúncia." });
+    }
+
     // 1. Validar que não está denunciando a si mesmo
-    if (reporter_id === parseInt(reported_id)) {
+    if (String(reporter_id) === reported_id) {
       return res.status(400).json({ error: "Você não pode denunciar o seu próprio perfil." });
+    }
+
+    const denunciado = await User.findByPk(reported_id, { attributes: ['id'] });
+    if (!denunciado) {
+      return res.status(404).json({ error: "Perfil não encontrado." });
     }
 
     // 2. Validar que não é uma denúncia duplicada (ainda pendente)
@@ -84,7 +110,7 @@ exports.listReports = async (req, res) => {
 exports.banUser = async (req, res) => {
   try {
     const { id } = req.params;
-    const report = await Report.findByPk(id);
+    const report = await reportPorId(id);
 
     if (!report) return res.status(404).json({ error: "Denúncia não encontrada." });
 
@@ -108,7 +134,9 @@ exports.banUser = async (req, res) => {
 exports.dismissReport = async (req, res) => {
   try {
     const { id } = req.params;
-    const report = await Report.findByPk(id);
+    const report = await reportPorId(id);
+
+    if (!report) return res.status(404).json({ error: "Denúncia não encontrada." });
 
     await report.update({
       status: 'dismissed',
@@ -127,7 +155,7 @@ exports.sendWarning = async (req, res) => {
   try {
     const { id } = req.params;
     const { message } = req.body; // O admin envia o texto do aviso
-    const report = await Report.findByPk(id);
+    const report = await reportPorId(id);
 
     if (!report) return res.status(404).json({ error: "Denúncia não encontrada." });
 
