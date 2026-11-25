@@ -149,22 +149,27 @@ exports.sendImageMessage = async (req, res) => {
 exports.getChatMessages = async (req, res) => {
   try {
     const { id } = req.params;
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 20;
+    // O id da conversa é inteiro: outra coisa é "não encontrada" (antes, 500).
+    if (!/^\d+$/.test(String(id))) return res.status(404).json({ error: 'Conversa não encontrada' });
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
     const offset = (page - 1) * limit;
+
+    // Só quem participa do match lê o histórico. Antes, qualquer usuário
+    // logado lia QUALQUER conversa trocando o número na URL (a checagem só
+    // valia para marcar como lida). Mesmo 404 das outras rotas da conversa.
+    const access = await resolveParticipants(id, req.user.id);
+    if (!access) return res.status(404).json({ error: 'Conversa não encontrada' });
 
     // Abrir a conversa conta como leitura. Marca ANTES de buscar para a
     // resposta já sair com os status atualizados. Respeita o Modo Discreto
     // e nunca derruba a listagem se algo falhar aqui.
-    if (page === 1 && req.user && req.user.id) {
+    if (page === 1) {
       try {
-        const access = await resolveParticipants(id, req.user.id);
-        if (access) {
-          await messageStatus.markRead({
-            db, io: req.app.get('socketio'), conversationId: id,
-            readerId: req.user.id, otherUserId: access.otherUserId,
-          });
-        }
+        await messageStatus.markRead({
+          db, io: req.app.get('socketio'), conversationId: id,
+          readerId: req.user.id, otherUserId: access.otherUserId,
+        });
       } catch (statusError) {
         console.error('Erro ao marcar conversa como lida:', statusError.message);
       }
