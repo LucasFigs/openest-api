@@ -19,6 +19,9 @@ const storage = new CloudinaryStorage({
   },
 });
 
-const upload = multer({ storage: storage });
+// Foto de perfil e selfie: só imagem (o Cloudinary converte para PNG), até
+// 10 MB e um arquivo por vez — ver middlewares/uploadRules.js.
+const { limits, filtroPerfil } = require('../middlewares/uploadRules');
+const upload = multer({ storage: storage, limits, fileFilter: filtroPerfil });
 
 module.exports = upload;

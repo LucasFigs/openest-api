@@ -1,7 +1,8 @@
 const express = require("express"); // Framework para criar o servidor HTTP
 const cors = require("cors"); // Middleware para habilitar CORS (Cross-Origin Resource Sharing)
 const helmet = require("helmet"); // Middleware para segurança HTTP, adiciona cabeçalhos de segurança
-const rateLimit = require("express-rate-limit"); // Middleware para limitar o número de requisições, prevenindo ataques de força bruta
+const { rateLimit, ipKeyGenerator } = require("express-rate-limit"); // Middleware para limitar o número de requisições, prevenindo ataques de força bruta
+const { errorHandler, naoEncontrado } = require("./middlewares/errorHandler"); // Erros sempre em JSON (sem stack trace)
 const http = require("http");
 const os = require("os"); // lista os IPs da rede local no log de inicialização // Módulo nativo do Node.js para criar um servidor HTTP, necessário para integrar com Socket.IO
 const { Server } = require("socket.io"); // Biblioteca para WebSockets, permitindo comunicação em tempo real entre cliente e servidor
@@ -102,14 +103,54 @@ const io = new Server(server, {
 app.use(limiter);
 app.set("socketio", io);
 
+// Força bruta no login: o limite geral (5000/15 min) deixava testar milhares
+// de senhas. Aqui só os ERROS contam (login certo não gasta), por IP + e-mail,
+// para uma pessoa errando não travar as outras do mesmo Wi-Fi.
+const normalizarEmail = (req) => String((req.body && req.body.email) || "").trim().toLowerCase();
+const limiteDeAuth = (opcoes) => rateLimit({
+  windowMs: 15 * 60 * 1000,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  ...opcoes,
+});
+app.post("/api/users/login", limiteDeAuth({
+  limit: 10,
+  skipSuccessfulRequests: true,
+  keyGenerator: (req) => `${ipKeyGenerator(req.ip || "")}|${normalizarEmail(req)}`,
+  message: { message: "Muitas tentativas de login. Aguarde 15 minutos e tente de novo.", error: "Muitas tentativas de login. Aguarde 15 minutos e tente de novo." },
+}));
+app.post("/api/users/register", limiteDeAuth({
+  limit: 30,
+  message: { error: "Muitos cadastros a partir desta rede. Tente de novo em alguns minutos." },
+}));
+app.post(["/api/users/forgot-password", "/api/users/reset-password"], limiteDeAuth({
+  limit: 20,
+  message: { error: "Muitas tentativas de recuperação de senha. Tente de novo em alguns minutos." },
+}));
+
 // ROTAS
 app.use("/api/users", userRoutes);
 app.use("/health", healthRoutes);
 app.use("/api", interactionRoutes);
 // (messageRoutes já está montado acima, junto das conversas: o 2º app.use nunca era alcançado.)
 
+// Rota inexistente e erros que escapam das rotas viram JSON (antes: HTML com
+// stack trace). Tem de ficar DEPOIS de todas as rotas.
+app.use(naoEncontrado);
+app.use(errorHandler);
+
 // Autenticação + eventos do Socket.IO (T045/T048) — ver src/socket.js
 setupSocket(io);
+
+// Rede de segurança: uma promise rejeitada sem .catch (ou uma exceção fora de
+// uma rota) derrubava o processo inteiro — e o nodemon só sobe de novo quando
+// algum arquivo muda. Agora o erro é registrado e a API continua no ar.
+process.on("unhandledRejection", (reason) => {
+  console.error("❌ Promise rejeitada sem tratamento:", reason);
+});
+process.on("uncaughtException", (error) => {
+  console.error("❌ Exceção não tratada (a API continua no ar):", error);
+});
 
 // Porta e host: 0.0.0.0 aceita conexões da rede local (celular Android no
 // mesmo Wi-Fi), não só do próprio notebook.

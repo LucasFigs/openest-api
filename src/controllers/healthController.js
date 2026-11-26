@@ -17,7 +17,9 @@ const check = async (req, res) => {
     return res.status(200).json(status);
   } catch (error) {
     status.database = 'offline';
-    status.message = error.message;
+    // Rota pública: o detalhe (host/usuário do banco) fica só no log.
+    console.error('Health check: banco indisponível:', error.message);
+    status.message = 'Banco de dados indisponível.';
     return res.status(503).json(status);
   }
 };
