@@ -4,7 +4,7 @@ const { Op } = require('sequelize');
 const { resolverOutroParticipante, mesclarEncontros } = require('../utils/eventos');
 const { userRoom } = require('../utils/rooms');
 const { confirmadosDosEventos, perfilResumo } = require('../services/communities');
-const { INVITE_TAG } = require('../services/messageSerializer');
+const { INVITE_TAG, INVITE_REJECTED_TEXT, INVITE_CANCELED_TEXT, parseMeeting, serializeMessage } = require('../services/messageSerializer');
 
 // Eventos de comunidade em que o usuário confirmou presença (e ainda participa).
 async function eventosDeComunidadeConfirmados(userId, periodo) {
@@ -49,38 +49,77 @@ async function eventosDeComunidadeConfirmados(userId, periodo) {
     }));
 }
 
+// Convites de encontro ainda SEM resposta nas conversas dos meus matches.
+// Só isso (e o encontro aceito) aparece em Encontros: dar Match sozinho não
+// cria encontro nenhum. Cada conversa entra com o convite mais recente.
+async function convitesPendentes(userId, periodo) {
+  if (!db.Message) return [];
+  const matches = await Match.findAll({
+    where: { [Op.or]: [{ user1_id: userId }, { user2_id: userId }] },
+    attributes: ['id', 'user1_id', 'user2_id'],
+  });
+  if (!matches.length) return [];
+  const conversas = await Conversation.findAll({ where: { match_id: matches.map((m) => m.id) }, attributes: ['id', 'match_id'] });
+  const outroDa = new Map(conversas.map((c) => {
+    const m = matches.find((x) => String(x.id) === String(c.match_id));
+    return [c.id, String(m.user1_id) === String(userId) ? m.user2_id : m.user1_id];
+  }));
+  if (!outroDa.size) return [];
+
+  const convites = await db.Message.findAll({
+    where: { conversation_id: [...outroDa.keys()], content: { [Op.startsWith]: INVITE_TAG } },
+    attributes: ['id', 'conversation_id', 'sender_id', 'content', 'created_at'],
+    order: [['created_at', 'DESC']],
+  });
+  const porConversa = new Map();
+  for (const c of convites) if (!porConversa.has(c.conversation_id)) porConversa.set(c.conversation_id, c);
+  if (!porConversa.size) return [];
+
+  const ids = [...new Set([...porConversa.keys()].map((id) => String(outroDa.get(id))))];
+  const usuarios = await User.findAll({ where: { id: ids }, attributes: ['id', 'name', 'foto_url', 'bio'] });
+  const porId = new Map(usuarios.map((u) => [String(u.id), u]));
+
+  return [...porConversa.values()].map((msg) => {
+    const dados = parseMeeting(msg.content, INVITE_TAG) || {};
+    const quando = dados.scheduled_at ? new Date(dados.scheduled_at) : null;
+    const dataValida = quando && !Number.isNaN(quando.getTime());
+    if (periodo && dataValida && (quando < new Date(periodo.inicio) || quando >= new Date(periodo.fim))) return null;
+    const outroId = String(outroDa.get(msg.conversation_id));
+    const outro = porId.get(outroId);
+    const nome = outro?.name || 'Usuário';
+    return {
+      id: `convite-${msg.id}`,
+      titulo: dados.titulo || `Encontro com ${nome}`,
+      data_encontro: dataValida ? quando.toISOString() : null,
+      local: dados.local || 'A combinar',
+      matchId: msg.conversation_id,
+      matchName: nome,
+      fotos: outro?.foto_url ? [outro.foto_url] : [],
+      bio: outro?.bio || '',
+      nota: dados.nota || '',
+      tipo: 'convite',
+      otherUserId: outroId,
+      // Quem convidou já confirmou; o outro ainda vai responder no chat.
+      confirmation: String(msg.sender_id) === String(userId) ? 'waiting_them' : 'waiting_me',
+    };
+  }).filter(Boolean);
+}
+
 // Encontros 1:1: os dois participantes e quem já confirmou.
 //   • 'agendado' → o convite foi aceito: os dois confirmaram;
-//   • 'match' (A combinar) → se há convite pendente na conversa, quem
-//     convidou já confirmou e o outro está "aguardando resposta".
+//   • 'convite'  → quem convidou confirmou; o outro está "aguardando resposta".
 async function participantesDosEncontros(userId, encontros) {
-  const lista = encontros.filter((e) => e.tipo === 'agendado' || e.tipo === 'match');
+  const lista = encontros.filter((e) => e.tipo === 'agendado' || e.tipo === 'convite');
   if (!lista.length) return encontros;
   const ids = [...new Set([userId, ...lista.map((e) => e.otherUserId).filter(Boolean)])];
   const usuarios = await User.findAll({ where: { id: ids }, attributes: ['id', 'name', 'foto_url', 'status_relacionamento', 'gender'] });
   const perfil = new Map(usuarios.map((u) => [String(u.id), perfilResumo(u)]));
 
-  const conversas = lista.filter((e) => e.tipo === 'match' && e.matchId).map((e) => e.matchId);
-  const convites = conversas.length && db.Message
-    ? await db.Message.findAll({
-      where: { conversation_id: conversas, content: { [Op.startsWith]: INVITE_TAG } },
-      attributes: ['conversation_id', 'sender_id', 'created_at'],
-      order: [['created_at', 'DESC']],
-    })
-    : [];
-  const conviteDa = new Map();
-  for (const c of convites) if (!conviteDa.has(c.conversation_id)) conviteDa.set(c.conversation_id, c);
-
   return encontros.map((e) => {
-    if (e.tipo !== 'agendado' && e.tipo !== 'match') return e;
+    if (e.tipo !== 'agendado' && e.tipo !== 'convite') return e;
     const eu = perfil.get(String(userId)) || { id: userId, name: 'Você', avatar: null };
     const outro = perfil.get(String(e.otherUserId)) || { id: e.otherUserId, name: e.matchName, avatar: null };
-    let confirmation = 'none';
-    if (e.tipo === 'agendado') confirmation = 'confirmed';
-    else {
-      const convite = conviteDa.get(e.matchId);
-      if (convite) confirmation = String(convite.sender_id) === String(userId) ? 'waiting_them' : 'waiting_me';
-    }
+    const confirmation = e.tipo === 'agendado' ? 'confirmed' : e.confirmation;
     const euConfirmei = confirmation === 'confirmed' || confirmation === 'waiting_them';
     const outroConfirmou = confirmation === 'confirmed' || confirmation === 'waiting_me';
     const participants = [
@@ -97,35 +136,19 @@ const meusEncontros = async (req, res) => {
     const userId = req.user.id;
     const { mes, ano } = req.query;
 
-    let dateFilter = {};
     let inicioStr, fimStr;
 
     // Filtro rigoroso por Mês e Ano
     if (mes && ano) {
       const inicio = new Date(parseInt(ano), parseInt(mes) - 1, 1);
       const fim    = new Date(parseInt(ano), parseInt(mes), 1);
-      dateFilter = { created_at: { [Op.gte]: inicio, [Op.lt]: fim } };
       inicioStr = inicio.toISOString();
       fimStr = fim.toISOString();
     }
 
-    const matches = await Match.findAll({
-      where: { [Op.or]: [{ user1_id: userId }, { user2_id: userId }], ...dateFilter },
-      order: [['created_at', 'DESC']],
-    });
-
-    const eventosDeMatch = await Promise.all(matches.map(async (match) => {
-      const outroUserId = match.user1_id === userId ? match.user2_id : match.user1_id;
-      const outroUser   = await User.findByPk(outroUserId, { attributes: ['id', 'name', 'foto_url', 'bio'] });
-      const conversa = await Conversation.findOne({ where: { match_id: match.id }, attributes: ['id'] });
-      return {
-        id: `match-${match.id}`, titulo: `Encontro com ${outroUser?.name || 'Usuário'}`,
-        data_encontro: match.created_at, local: 'A combinar via chat', matchId: conversa?.id || null,
-        matchName: outroUser?.name || 'Usuário', fotos: outroUser?.foto_url ? [outroUser.foto_url] : [],
-        bio: outroUser?.bio || '', tipo: 'match',
-        otherUserId: outroUserId ? String(outroUserId) : null, // chave de deduplicação
-      };
-    }));
+    // Convites enviados no chat que ainda esperam resposta (nunca um match sozinho).
+    const convites = await convitesPendentes(userId, mes && ano ? { inicio: inicioStr, fim: fimStr } : null)
+      .catch((err) => { console.error('Erro ao buscar convites:', err.message); return []; });
 
     let eventosAgendados = [];
     try {
@@ -166,8 +189,8 @@ const meusEncontros = async (req, res) => {
     } catch (_) {}
 
     // 🔒 Deduplicação por par de usuários: cada pessoa aparece UMA única vez.
-    // Um encontro AGENDADO substitui o card "A combinar" (match) do mesmo par.
-    const resultado = mesclarEncontros(eventosDeMatch, eventosAgendados);
+    // Um encontro AGENDADO (convite aceito) substitui o convite pendente do par.
+    const resultado = mesclarEncontros(convites, eventosAgendados);
 
     // Eventos de comunidade com presença confirmada entram na mesma agenda
     // (tipo 'comunidade', id 'comm-<id>'). Não participam da deduplicação.
@@ -296,6 +319,35 @@ const cancelarEvento = async (req, res) => {
         : 0;
       if (!removidas) return res.status(404).json({ error: 'Encontro não encontrado.' });
       return res.status(200).json({ success: true, message: 'Presença cancelada.', tipo: 'comunidade' });
+    }
+
+    // Convite pendente ('convite-<mensagem>'): "Desistir" só encerra o CONVITE.
+    // Quem convidou cancela; quem recebeu recusa. O Match continua.
+    const convite = /^convite-(\d+)$/.exec(String(req.params.id || ''));
+    if (convite) {
+      const msg = db.Message ? await db.Message.findByPk(Number(convite[1])) : null;
+      const conversa = msg ? await Conversation.findByPk(msg.conversation_id, { attributes: ['id', 'match_id'] }) : null;
+      const match = conversa ? await Match.findByPk(conversa.match_id, { attributes: ['user1_id', 'user2_id'] }) : null;
+      const participa = match && [String(match.user1_id), String(match.user2_id)].includes(String(userId));
+      if (!participa || !String(msg.content || '').startsWith(INVITE_TAG)) {
+        return res.status(404).json({ error: 'Encontro não encontrado.' });
+      }
+      const fuiEu = String(msg.sender_id) === String(userId);
+      await msg.update({ content: fuiEu ? INVITE_CANCELED_TEXT : INVITE_REJECTED_TEXT });
+      try {
+        const io = req.app.get('socketio');
+        if (io) {
+          const publica = serializeMessage(msg);
+          io.to(`chat_${msg.conversation_id}`).emit('invite_updated', {
+            messageId: msg.id, eventId: msg.id, status: fuiEu ? 'cancelado' : 'recusado', content: publica.content, meeting: null,
+          });
+          const outroId = String(match.user1_id) === String(userId) ? match.user2_id : match.user1_id;
+          io.to(userRoom(outroId)).emit('encontro_cancelado', { by: userId, other_user_id: userId });
+        }
+      } catch (socketError) {
+        console.error('Erro ao avisar o convite cancelado:', socketError.message);
+      }
+      return res.status(200).json({ success: true, tipo: 'convite', status: fuiEu ? 'cancelado' : 'recusado' });
     }
 
     const vinculo = await resolverVinculo(req.params.id, userId, req.body || {});

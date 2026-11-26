@@ -277,3 +277,61 @@ test('passar ANTES não esconde uma curtida nova; passar de novo tira; curtir de
   assert.equal(match.body.matched, true);
   assert.equal((await chamar(interactionController.recebidas, leandro.id)).body.count, 0);
 });
+
+test('Match recíproco NÃO cria encontro; só um convite no chat aparece em Encontros', async () => {
+  const io = fakeIo();
+  const duda = await usuario('Duda');
+  const edu = await usuario('Edu');
+  await chamar(interactionController.interagir, duda.id, { io, body: { targetUserId: edu.id } });
+  const match = await chamar(interactionController.interagir, edu.id, { io, body: { targetUserId: duda.id } });
+  assert.equal(match.body.matched, true);
+  const conversa = await db.Conversation.findByPk(match.body.conversationId);
+  assert.ok(conversa, 'cria a conversa privada');
+  assert.ok(await db.Match.findByPk(conversa.match_id), 'cria o match');
+
+  // Nada em Encontros para nenhum dos dois (antes aparecia "A combinar").
+  for (const u of [duda, edu]) {
+    const lista = (await chamar(eventController.meusEncontros, u.id)).body;
+    assert.deepEqual(lista.filter((e) => [duda.id, edu.id].includes(e.otherUserId)), [], `sem encontro automático para ${u.name}`);
+  }
+
+  // Duda envia um convite no chat → vira card de convite para os dois.
+  const quando = new Date(Date.now() + 3 * 86400000).toISOString();
+  const convite = await db.Message.create({
+    conversation_id: conversa.id, sender_id: duda.id,
+    content: `${INVITE_TAG}${JSON.stringify({ titulo: 'Jantar', scheduled_at: quando, local: 'Recife Antigo' })}`,
+  });
+  const daDuda = (await chamar(eventController.meusEncontros, duda.id)).body.find((e) => e.otherUserId === edu.id);
+  assert.equal(daDuda.tipo, 'convite');
+  assert.equal(daDuda.id, `convite-${convite.id}`);
+  assert.equal(daDuda.titulo, 'Jantar');
+  assert.equal(daDuda.local, 'Recife Antigo');
+  assert.equal(new Date(daDuda.data_encontro).toISOString(), quando);
+  assert.equal(daDuda.confirmation, 'waiting_them');
+  assert.equal((await chamar(eventController.meusEncontros, edu.id)).body.find((e) => e.otherUserId === duda.id).confirmation, 'waiting_me');
+
+  // Duda desiste do convite: o convite é cancelado, o Match continua.
+  const desistir = await chamar(eventController.cancelarEvento, duda.id, { io, params: { id: `convite-${convite.id}` } });
+  assert.equal(desistir.statusCode, 200, JSON.stringify(desistir.body));
+  assert.equal(desistir.body.status, 'cancelado');
+  assert.equal((await convite.reload()).content, '❌ Convite Cancelado');
+  assert.ok(await db.Match.findByPk(conversa.match_id), 'o match continua');
+  assert.equal((await chamar(eventController.meusEncontros, duda.id)).body.filter((e) => e.otherUserId === edu.id).length, 0);
+  assert.equal(io.doEvento('invite_updated').length, 1);
+
+  // Quem não participa da conversa não consegue mexer no convite.
+  const outro = await chamar(eventController.cancelarEvento, ana.id, { params: { id: `convite-${convite.id}` } });
+  assert.equal(outro.statusCode, 404);
+});
+
+test('Descobrir (/curtir): o match devolve a conversa para abrir o chat direto', async () => {
+  const fe = await usuario('Fe');
+  const gil = await usuario('Gil');
+  const primeira = await chamar(interactionController.curtirPerfil, fe.id, { params: { usuarioId: gil.id } });
+  assert.equal(primeira.body.conversationId, null);
+  const res = await chamar(interactionController.curtirPerfil, gil.id, { params: { usuarioId: fe.id } });
+  assert.equal(res.body.match, true);
+  assert.ok(await db.Conversation.findByPk(res.body.conversationId));
+  const encontros = (await chamar(eventController.meusEncontros, gil.id)).body;
+  assert.equal(encontros.filter((e) => e.otherUserId === fe.id).length, 0, 'match pelo Descobrir também não vira encontro');
+});
