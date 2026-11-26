@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const db = require('../models');
+const { fotosDoPerfil } = require('../services/publicProfile');
 
 // T021 — limite da galeria de fotos de perfil (grid de até N no mobile/web).
 const MAX_PROFILE_PHOTOS = 6;
@@ -84,7 +85,18 @@ const login = async (req, res) => {
     );
 
     return res.status(200).json({
-      user: { id: user.id, name: user.name, email: user.email, is_admin: user.is_admin },
+      // Fotos já no login: sem elas a sessão do web/app ficava sem foto
+      // (o "É um Match!" e a barra lateral caíam nas iniciais).
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        is_admin: user.is_admin,
+        foto_url: fotosDoPerfil(user.foto_url, user.photos)[0] || null,
+        photos: fotosDoPerfil(user.foto_url, user.photos),
+        avatar: fotosDoPerfil(user.foto_url, user.photos)[0] || null,
+        verificado: Boolean(user.verificado),
+      },
       token
     });
   } catch (error) {
