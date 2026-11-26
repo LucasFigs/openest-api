@@ -10,7 +10,9 @@
 // comunidades (Avisos só admin, Geral, adicionar Matches, eventos com
 // confirmados), eventos de socket (new_like_received, new_match,
 // join_community_group, send_community_message), ids inválidos (4xx, nunca
-// 500), troca de senha e rotas de admin. No fim apaga TUDO o que criou.
+// 500), troca de senha, rotas de admin e segurança (erros em JSON, upload só
+// de imagem, força bruta no login, encontro só com Match, conta excluída fora
+// do socket). No fim apaga TUDO o que criou.
 const path = require('path');
 
 process.chdir(path.join(__dirname, '..')); // o .env da API fica aqui
@@ -404,6 +406,62 @@ async function bateriaContaExcluida() {
   check(!(r.json || []).some((e) => e.otherUserId === sai.id), 'convite de quem excluiu a conta sai de Encontros', resumo(r));
 }
 
+// ── 10. Segurança (auditoria final) ───────────────────────────────────────
+async function bateriaSeguranca() {
+  const ana = await registrar('SegAna');
+  const bia = await registrar('SegBia');
+  const estranha = await registrar('SegEstranha');
+  const amanha = new Date(Date.now() + 86400000).toISOString();
+
+  // Erros em JSON, nunca HTML com stack trace.
+  let res = await fetch(`${BASE}/api/users/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"email": ' });
+  let texto = await res.text();
+  check(res.status === 400 && texto.trim().startsWith('{') && !/\.js:\d+/.test(texto), 'JSON malformado → 400 em JSON, sem stack trace', `HTTP ${res.status} ${texto.slice(0, 120)}`);
+  let r = await req('GET', '/api/nao-existe/de-jeito-nenhum', { token: ana.token });
+  check(r.status === 404 && r.json && typeof r.json === 'object' && r.json.error, 'rota inexistente → 404 em JSON', resumo(r));
+
+  // Upload: arquivo que não é imagem é recusado ANTES de ir para o Cloudinary.
+  const form = new FormData();
+  form.append('image', new Blob(['nao sou uma imagem'], { type: 'text/plain' }), 'nota.txt');
+  res = await fetch(`${BASE}/api/users/upload-photo`, { method: 'POST', headers: { Authorization: `Bearer ${ana.token}` }, body: form });
+  texto = await res.text();
+  check(res.status === 400 && /imagem/i.test(texto) && texto.trim().startsWith('{'), 'upload de arquivo que não é imagem → 400 em JSON', `HTTP ${res.status} ${texto.slice(0, 120)}`);
+
+  // Força bruta no login: 10 senhas erradas e a 11ª é barrada; outra conta da
+  // mesma rede continua entrando normalmente.
+  for (let i = 0; i < 10; i++) await req('POST', '/api/users/login', { body: { email: ana.email, password: `errada-${i}` } });
+  r = await req('POST', '/api/users/login', { body: { email: ana.email, password: 'errada-final' } });
+  check(r.status === 429, 'login: 11ª senha errada seguida → 429 (força bruta barrada)', resumo(r));
+  r = await req('POST', '/api/users/login', { body: { email: bia.email, password: SENHA } });
+  check(r.status === 200, 'login de outra conta da mesma rede continua funcionando', resumo(r));
+
+  // Double opt-in: encontro só com Match, pela conversa dos dois.
+  r = await req('POST', '/api/events/agendar', { token: ana.token, body: { conversation_id: 1, other_user_id: estranha.id, scheduled_at: amanha } });
+  check(r.status === 403, 'marcar encontro com quem não é Match → 403', resumo(r));
+  r = await req('GET', '/api/events/meus-encontros', { token: estranha.token });
+  check(Array.isArray(r.json) && r.json.length === 0, 'nada aparece na agenda de quem não é Match', resumo(r));
+  await req('POST', '/api/interactions', { token: ana.token, body: { targetUserId: bia.id } });
+  r = await req('POST', '/api/interactions', { token: bia.token, body: { targetUserId: ana.id } });
+  const conversa = r.json?.conversationId;
+  r = await req('POST', '/api/events/agendar', { token: bia.token, body: { conversation_id: conversa, other_user_id: ana.id, titulo: 'Café (smoke)', scheduled_at: amanha } });
+  check(r.status === 201, 'com Match, marcar encontro pela conversa dos dois → 201', resumo(r));
+
+  // Chat e galeria.
+  r = await req('POST', '/api/mensagens', { token: ana.token, body: { conversation_id: conversa, content: 'a'.repeat(4001) } });
+  check(r.status === 400, 'mensagem acima de 4000 caracteres → 400', resumo(r));
+  r = await req('PUT', '/api/users/perfil', { token: ana.token, body: { photos: ['javascript:alert(1)'] } });
+  check(r.status === 200 && Array.isArray(r.json?.user?.photos) && r.json.user.photos.length === 0, 'galeria descarta endereço "javascript:"', resumo(r));
+
+  // Conta excluída: o token antigo não abre mais o socket nem o REST.
+  const tokenAntigo = estranha.token;
+  await req('DELETE', '/api/users/conta', { token: estranha.token });
+  let recusado = false;
+  try { sockets.push(await socketDe(tokenAntigo)); } catch { recusado = true; }
+  check(recusado, 'socket com token de conta excluída é recusado no handshake');
+  r = await req('GET', '/api/users/perfil', { token: tokenAntigo });
+  check(r.status === 401, 'REST com token de conta excluída → 401', resumo(r));
+}
+
 async function limpar() {
   sockets.forEach((s) => s.disconnect());
   if (!criados.length) return;
@@ -433,6 +491,7 @@ async function limpar() {
     await bateria();
     await bateriaSuperMatch();
     await bateriaContaExcluida();
+    await bateriaSeguranca();
   } catch (error) {
     check(false, 'bateria interrompida', error.message);
   } finally {
