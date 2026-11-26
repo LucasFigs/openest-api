@@ -18,7 +18,7 @@ const { notifyNewMessage } = require('../services/notificationService');
 const { getOtherParticipantId } = require('../services/notificationContent');
 const messageStatus = require('../services/messageStatus');
 const {
-  serializeMessage, parseMeeting, buildMeetingContent, INVITE_TAG, INVITE_REJECTED_TEXT,
+  serializeMessage, parseMeeting, buildMeetingContent, INVITE_TAG, INVITE_REJECTED_TEXT, MAX_TEXT_MESSAGE,
 } = require('../services/messageSerializer');
 const { findReplyTarget, replyInclude } = require('../services/replies');
 const viewOnce = require('../services/viewOnce');
@@ -30,6 +30,25 @@ const toBool = (value) => value === true || ['true', '1', 'on'].includes(String(
 // "não encontrada" (antes ia direto ao PostgreSQL e virava 500).
 const ID_RE = /^\d{1,10}$/;
 const idValido = (valor) => ID_RE.test(String(valor ?? ''));
+
+// 500 sem detalhes internos: antes ia `error.message` cru (texto do
+// PostgreSQL/Sequelize) para o cliente. O detalhe fica só no log.
+const erroInterno = (res, error, mensagem = 'Erro interno ao processar a mensagem.') => {
+  console.error(`❌ ${mensagem}`, error);
+  return res.status(500).json({ error: mensagem });
+};
+
+// Foto já subiu para o Cloudinary (o multer roda antes do controller), mas o
+// pedido foi recusado (conversa inexistente / não participa): apaga a imagem
+// para não ficar arquivo órfão na nuvem — antes qualquer pessoa logada
+// conseguia encher o Cloudinary mandando fotos para conversas alheias.
+const descartarUpload = (req) => {
+  const url = req.file && (req.file.path || req.file.secure_url);
+  if (!url) return;
+  Promise.resolve()
+    .then(() => viewOnce.defaultDestroyMedia(url))
+    .catch((e) => console.warn('[upload recusado] Não apagou a imagem:', e && e.message));
+};
 
 // Confirma que o usuário logado participa da conversa e devolve o outro id.
 async function resolveParticipants(conversationId, userId) {
@@ -55,7 +74,7 @@ exports.marcarComoEntregue = async (req, res) => {
       db, io, conversationId, recipientId: req.user.id,
     });
     return res.json({ success: true, status: 'delivered', updated: result.updatedIds.length });
-  } catch (error) { return res.status(500).json({ error: error.message }); }
+  } catch (error) { return erroInterno(res, error, 'Erro ao marcar como entregue.'); }
 };
 
 // POST /api/conversas/:id/ler — 2 checks AZUIS, exceto se qualquer um dos
@@ -76,13 +95,21 @@ exports.marcarComoLida = async (req, res) => {
       updated: result.updatedIds.length,
       read_receipts_blocked: !result.allowRead,
     });
-  } catch (error) { return res.status(500).json({ error: error.message }); }
+  } catch (error) { return erroInterno(res, error, 'Erro ao marcar como lida.'); }
 };
 
 exports.sendMessage = async (req, res) => {
   try {
-    const { conversation_id, content, reply_to_id } = req.body;
+    const { conversation_id, reply_to_id } = req.body || {};
     const sender_id = req.user.id;
+    // Texto obrigatório e com teto (antes: vazio/objeto virava 500 no banco,
+    // e não havia limite de tamanho).
+    const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+    if (!content) return res.status(400).json({ error: "A mensagem não pode ficar vazia." });
+    if (content.length > MAX_TEXT_MESSAGE) {
+      return res.status(400).json({ error: `A mensagem pode ter até ${MAX_TEXT_MESSAGE} caracteres.` });
+    }
+    if (!idValido(conversation_id)) return res.status(404).json({ message: "Conversa não encontrada", error: "Conversa não encontrada" });
     const conversation = await Conversation.findByPk(conversation_id);
     if (!conversation) return res.status(404).json({ message: "Conversa não encontrada" });
 
@@ -100,7 +127,7 @@ exports.sendMessage = async (req, res) => {
     });
     const publica = serializeMessage(newMessage, citada);
 
-    const io = req.app.get('socketio'); 
+    const io = req.app.get('socketio');
     io.to(`chat_${conversation_id}`).emit('new_message', publica);
     // Sem await: o push é enviado em segundo plano e nunca derruba a resposta.
     notifyNewMessage({ io, conversationId: conversation_id, senderId: sender_id, senderName: req.user.name, senderAvatar: req.user.foto_url, recipientId, content });
@@ -112,7 +139,7 @@ exports.sendMessage = async (req, res) => {
     }).catch((e) => console.error('Erro ao marcar lidas ao responder:', e.message));
 
     return res.status(201).json(publica);
-  } catch (error) { return res.status(500).json({ error: error.message }); }
+  } catch (error) { return erroInterno(res, error, 'Erro ao enviar a mensagem.'); }
 };
 
 exports.sendImageMessage = async (req, res) => {
@@ -125,15 +152,15 @@ exports.sendImageMessage = async (req, res) => {
     const sender_id = req.user.id;
     if (!req.file) return res.status(400).json({ error: "Nenhuma imagem foi enviada" });
 
-    const imageUrl = req.file.path; 
-    const conversation = await Conversation.findByPk(conversation_id);
-    if (!conversation) return res.status(404).json({ message: "Conversa não encontrada" });
+    const imageUrl = req.file.path;
+    const conversation = idValido(conversation_id) ? await Conversation.findByPk(conversation_id) : null;
+    if (!conversation) { descartarUpload(req); return res.status(404).json({ message: "Conversa não encontrada" }); }
 
     const match = await Match.findByPk(conversation.match_id);
-    if (!match) return res.status(404).json({ message: "Match não encontrado" });
+    if (!match) { descartarUpload(req); return res.status(404).json({ message: "Match não encontrado" }); }
 
     const recipientId = getOtherParticipantId(match, sender_id);
-    if (!recipientId) return res.status(403).json({ error: "Você não participa desta conversa" });
+    if (!recipientId) { descartarUpload(req); return res.status(403).json({ error: "Você não participa desta conversa" }); }
 
     const citada = await findReplyTarget({ Message, User, conversationId: conversation_id, replyToId: req.body.reply_to_id });
     const newMessage = await Message.create({
@@ -144,12 +171,12 @@ exports.sendImageMessage = async (req, res) => {
 
     // Visualização única: a URL NÃO vai no new_message, nem na resposta, nem
     // na notificação — só na abertura (PATCH /mensagens/:id/open-view-once).
-    const io = req.app.get('socketio'); 
+    const io = req.app.get('socketio');
     io.to(`chat_${conversation_id}`).emit('new_message', publica);
     notifyNewMessage({ io, conversationId: conversation_id, senderId: sender_id, senderName: req.user.name, senderAvatar: req.user.foto_url, recipientId, content: isViewOnce ? null : imageUrl, isImage: true, isViewOnce });
 
     return res.status(201).json(publica);
-  } catch (error) { return res.status(500).json({ error: error.message }); }
+  } catch (error) { descartarUpload(req); return erroInterno(res, error, 'Erro ao enviar a foto.'); }
 };
 
 exports.getChatMessages = async (req, res) => {
@@ -187,7 +214,7 @@ exports.getChatMessages = async (req, res) => {
       include: replyInclude(Message, User), distinct: true,
     });
     return res.json({ messages: rows.map((m) => serializeMessage(m)), pagination: { total: count, page, limit, hasNext: count > (offset + limit) } });
-  } catch (error) { return res.status(500).json({ error: error.message }); }
+  } catch (error) { return erroInterno(res, error, 'Erro ao carregar as mensagens.'); }
 };
 
 // PATCH /api/mensagens/:id/open-view-once — o destinatário abre a foto.
@@ -206,14 +233,14 @@ exports.abrirVisualizacaoUnica = async (req, res) => {
     if (error instanceof viewOnce.ViewOnceError) {
       return res.status(error.status).json({ error: error.message, code: error.code });
     }
-    return res.status(500).json({ error: error.message });
+    return erroInterno(res, error, 'Erro ao abrir a foto.');
   }
 };
 
 exports.deleteMessage = async (req, res) => {
   try {
     const { id } = req.params;
-    const userId = req.user.id; 
+    const userId = req.user.id;
     if (!idValido(id)) return res.status(404).json({ error: "Mensagem não encontrada" });
     const message = await Message.findByPk(id);
     if (!message) return res.status(404).json({ error: "Mensagem não encontrada" });
@@ -226,11 +253,11 @@ exports.deleteMessage = async (req, res) => {
       viewOnce.defaultDestroyMedia(midiaPendente)
         .catch((e) => console.error('Erro ao apagar mídia de visualização única:', e.message));
     }
-    
+
     const io = req.app.get('socketio');
     io.to(`chat_${conversationId}`).emit('message_deleted', id);
     return res.json({ success: true, message: "Apagada" });
-  } catch (error) { return res.status(500).json({ error: error.message }); }
+  } catch (error) { return erroInterno(res, error, 'Erro ao apagar a mensagem.'); }
 };
 
 // 🔥 NOVA FUNÇÃO: RESPONDE AO CONVITE
@@ -271,5 +298,5 @@ exports.responderConvite = async (req, res) => {
     });
 
     return res.json({ success: true, message: novoStatus, data: publica });
-  } catch (error) { return res.status(500).json({ error: error.message }); }
+  } catch (error) { return erroInterno(res, error, 'Erro ao responder o convite.'); }
 };

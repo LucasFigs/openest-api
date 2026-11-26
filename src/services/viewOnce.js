@@ -33,6 +33,10 @@ async function defaultDestroyMedia(url) {
   if (!String(url || '').includes('res.cloudinary.com')) return { skipped: true };
   const publicId = publicIdFromUrl(url);
   if (!publicId) return { skipped: true };
+  // Só ids com caracteres do próprio Cloudinary (pasta/nome). Um "&" ou "="
+  // vindo de uma URL montada pelo cliente poderia injetar argumentos na
+  // chamada assinada (falha conhecida do SDK cloudinary v1, ver npm audit).
+  if (!/^[\w\-/.]+$/.test(publicId)) return { skipped: true };
   const cloudinary = require('cloudinary').v2; // singleton já configurado em config/cloudinary
   return cloudinary.uploader.destroy(publicId);
 }

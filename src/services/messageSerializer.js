@@ -15,6 +15,9 @@ const INVITE_REJECTED_TEXT = '❌ Convite Recusado';
 // Quem convidou desistiu (pela tela Encontros) antes da resposta.
 const INVITE_CANCELED_TEXT = '❌ Convite Cancelado';
 const REPLY_PREVIEW_MAX = 200;
+// Teto de uma mensagem de texto do chat 1:1 (REST e socket). Antes não havia:
+// o socket aceitava até 1 MB por mensagem. Convites/localização são bem menores.
+const MAX_TEXT_MESSAGE = 4000;
 
 const IMAGE_URL = /^https?:\/\/\S+\.(png|jpe?g|gif|webp|heic)(\?\S*)?$/i;
 const GIF_HOST = /^https?:\/\/\S*(giphy\.com|tenor\.com|media\d*\.giphy)/i;
@@ -137,6 +140,7 @@ module.exports = {
   INVITE_REJECTED_TEXT,
   INVITE_CANCELED_TEXT,
   VIEW_ONCE_OPENED_MARK,
+  MAX_TEXT_MESSAGE,
   parseMeeting,
   buildMeetingContent,
   replySummary,

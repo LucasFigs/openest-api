@@ -245,6 +245,18 @@ async function contarMembros(db, communityId) {
   return db.CommunityMember.count({ where: { community_id: communityId, status: 'active' } });
 }
 
+// Quem SAI deixa de receber em tempo real. Antes, quem saía da comunidade
+// (ou de um subgrupo) continuava nas salas do Socket.IO e seguia recebendo
+// cada mensagem nova (new_community_message) até reconectar.
+function tirarDasSalas(io, userId, salas) {
+  if (!io || typeof io.in !== 'function' || !salas.length) return;
+  try {
+    io.in(userRoom(userId)).socketsLeave(salas);
+  } catch (error) {
+    console.error('❌ Erro ao tirar o usuário das salas da comunidade:', error.message);
+  }
+}
+
 async function avisarNovaMensagem({ db, io, mensagem, communityId }) {
   if (!io) return null;
   const completa = await db.CommunityMessage.findByPk(mensagem.id, { include: includeMensagem(db) });
@@ -464,7 +476,7 @@ async function sair({ db, io, communityId, userId }) {
     });
     if (!restantes.length) {
       await comunidade.destroy({ transaction });
-      return { apagada: true };
+      return { apagada: true, grupoIds: grupos.map((g) => g.id) };
     }
     if (eraAdminAtivo && !restantes.some((m) => m.role === 'admin')) {
       await restantes[0].update({ role: 'admin' }, { transaction });
@@ -473,9 +485,10 @@ async function sair({ db, io, communityId, userId }) {
     const aviso = membro.status === 'active' && avisos
       ? await mensagemDeSistema(db, avisos.id, `${usuario?.name || 'Alguém'} saiu da comunidade`, transaction)
       : null;
-    return { apagada: false, aviso };
+    return { apagada: false, aviso, grupoIds: grupos.map((g) => g.id) };
   });
 
+  tirarDasSalas(io, userId, [communityRoom(comunidade.id), ...resultado.grupoIds.map(groupRoom)]);
   if (io) {
     if (resultado.apagada) io.to(communityRoom(comunidade.id)).emit('community_deleted', { community_id: comunidade.id });
     else {
@@ -613,13 +626,14 @@ async function entrarNoGrupo({ db, communityId, groupId, userId }) {
   return grupo;
 }
 
-async function sairDoGrupo({ db, communityId, groupId, userId }) {
+async function sairDoGrupo({ db, io, communityId, groupId, userId }) {
   await exigirMembro(db, communityId, userId);
   if (!isId(groupId)) falha(404, 'Grupo não encontrado.');
   const grupo = await db.CommunityGroup.findOne({ where: { id: groupId, community_id: communityId } });
   if (!grupo) falha(404, 'Grupo não encontrado.');
   if (grupo.is_announcement) falha(400, 'Não dá para sair do canal de Avisos; para isso, saia da comunidade.');
   await db.CommunityGroupMember.destroy({ where: { group_id: grupo.id, user_id: userId } });
+  tirarDasSalas(io, userId, [groupRoom(grupo.id)]);
   return { left: true };
 }
 
