@@ -112,7 +112,7 @@ async function contarRecebidas(db, userId) {
   const [linha] = await db.sequelize.query(
     `SELECT COUNT(DISTINCT i.from_user_id)::int AS total
        FROM interactions i
-       JOIN "Users" u ON u.id = i.from_user_id AND COALESCE(u.is_banned, false) = false
+       JOIN "Users" u ON u.id = i.from_user_id AND COALESCE(u.is_banned, false) = false AND u.deleted_at IS NULL
       WHERE i.to_user_id = :userId AND i.type = 'like'
         AND NOT EXISTS (SELECT 1 FROM interactions r WHERE r.from_user_id = :userId AND r.to_user_id = i.from_user_id
                           AND (r.type = 'like' OR r.created_at >= i.created_at))
@@ -167,6 +167,14 @@ async function registrarInteracao({ db, io, fromId, toId, type = 'like', source,
     // depois de ser passado. Repetir um ★ que já vale não gasta.
     const superNovo = superMatch && (!existente || !existente.is_super || Boolean(passouDepois));
     if (superNovo) {
+      // A trava acima é do PAR; ★ para pessoas diferentes rodavam em paralelo,
+      // todos viam a cota livre e gravavam (até 5 de uma vez). Esta trava é do
+      // USUÁRIO: um ★ por vez conta e grava; o próximo já vê o anterior.
+      // (Ordem fixa par → usuário em todo lugar: sem risco de deadlock.)
+      await db.sequelize.query('SELECT pg_advisory_xact_lock(hashtext(:chave))', {
+        replacements: { chave: `super:${fromId}` },
+        transaction,
+      });
       const cota = await cotaSuperMatch({ db, userId: fromId, agora, transaction });
       if (cota.remaining <= 0) falha(429, MSG_LIMITE_SUPER, { nextResetAt: cota.nextResetAt, superQuota: cota });
     }
