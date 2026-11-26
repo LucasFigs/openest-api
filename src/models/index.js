@@ -60,6 +60,8 @@ db.PushToken = require('./pushToken')(sequelize, Sequelize); // T048 — tokens 
 // Denúncias de perfil. Sem este registro, `Report` era undefined no
 // reportController e toda denúncia (mobile e web) respondia 500.
 db.Report = require('./report')(sequelize, Sequelize);
+// Comunidades (hub + Avisos + subgrupos + eventos) — ver models/community.js.
+Object.assign(db, require('./community')(sequelize));
 
 // 4º PASSO: Executar as associações (ligar as tabelas umas às outras)
 Object.keys(db).forEach(modelName => {

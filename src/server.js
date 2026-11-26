@@ -16,6 +16,7 @@ const adminRoutes = require('./routes/adminRoutes'); // Importa as rotas relacio
 const swaggerUi = require('swagger-ui-express'); // Biblioteca para servir a interface do Swagger, que é uma ferramenta de documentação de APIs
 const swaggerJsdoc = require('swagger-jsdoc'); // Biblioteca para gerar a especificação do Swagger a partir de comentários JSDoc nas rotas, facilitando a documentação automática da API
 const eventRoutes = require('./routes/eventroutes');
+const communityRoutes = require('./routes/communityRoutes'); // Comunidades (Avisos, subgrupos, eventos)
 const { setupSocket } = require("./socket"); // T045 — eventos de chat em tempo real
 
 
@@ -34,6 +35,7 @@ app.use(privateNetworkAccess);
 app.use(cors(corsOptions));
 app.use(express.json());
 app.use('/api/events', eventRoutes);
+app.use('/api/communities', communityRoutes);
 
 
 // 👇 CONFIGURAÇÃO DO SWAGGER 👇

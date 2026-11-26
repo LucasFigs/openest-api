@@ -23,6 +23,7 @@ const { userRoom, chatRoom } = require('./utils/rooms');
 const { serializeMessage } = require('./services/messageSerializer');
 const viewOnceService = require('./services/viewOnce');
 const { findReplyTarget } = require('./services/replies');
+const { registerCommunityHandlers } = require('./communitySocket');
 
 function defaultVerifyToken(token) {
   return new Promise((resolve, reject) => {
@@ -303,6 +304,11 @@ function setupSocket(io, deps = {}) {
     };
     socket.on('typing_start', relayTyping(true));
     socket.on('typing_stop', relayTyping(false));
+
+    // Comunidades: hub, subgrupos e mensagens (ver src/communitySocket.js).
+    if (deps.communities !== false) {
+      registerCommunityHandlers({ io, socket, db, logger });
+    }
 
     // 5. Desconexão
     socket.on('disconnect', () => {
