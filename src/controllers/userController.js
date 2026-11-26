@@ -534,7 +534,22 @@ const exportUserData = async (req, res) => {
   }
 };
 
+// GET /api/users/:id — perfil completo de outra pessoa (todas as fotos, sem
+// repetir) + relationshipWithMe ('none' | 'liked_by_me' | 'liked_me' | 'matched')
+// e conversationId quando já há match. Mesmos campos públicos do chat.
+const perfilDeUsuario = async (req, res) => {
+  const likes = require('../services/likes');
+  try {
+    return res.status(200).json(await likes.perfilComRelacao({ db, meId: req.user.id, userId: req.params.id }));
+  } catch (error) {
+    if (error instanceof likes.LikeError) return res.status(error.status).json({ message: error.message, error: error.message });
+    console.error("Erro ao carregar perfil:", error);
+    return res.status(500).json({ error: 'Erro ao carregar o perfil.' });
+  }
+};
+
 module.exports = {
+  perfilDeUsuario,
   register,
   login,
   forgotPassword,

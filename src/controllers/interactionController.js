@@ -1,7 +1,6 @@
 const db = require('../models');
 const { Interaction, Match, Conversation, Message, User } = db;
 const { Op } = require('sequelize'); // Importante para o Op.or
-const { notifyNewMatch } = require('../services/notificationService'); // T048 — aviso de novo match
 
 // IDs de usuário são UUID: qualquer outra coisa é 400 (antes virava 500 no banco).
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -25,90 +24,61 @@ const validarAlvo = async (from_user_id, to_user_id, { acao }) => {
 // Trava do par (curtir, passar, criar/desfazer match): ver services/pairLock.
 // A mesma trava é usada ao desfazer o match pela conversa.
 const { comTravaDoPar } = require('../services/pairLock');
+// Regra única da curtida (Descobrir e comunidade): match recíproco com
+// new_match, ou aviso new_like_received para quem foi curtido.
+const likes = require('../services/likes');
 
-// Match entre userA e userB, se a curtida for recíproca. Roda dentro da trava
-// do par. Devolve { isMatch, novo } — `novo` traz o match/conversa recém-criados
-// (para avisar os dois usuários só DEPOIS do commit).
-const checkMatch = async (userA, userB, transaction) => {
-  const interactionBack = await Interaction.findOne({
-    where: { from_user_id: userB, to_user_id: userA, type: 'like' },
-    transaction,
-  });
-  if (!interactionBack) return { isMatch: false, novo: null };
-
-  const existingMatch = await Match.findOne({
-    where: {
-      [Op.or]: [
-        { user1_id: userA, user2_id: userB },
-        { user1_id: userB, user2_id: userA }
-      ]
-    },
-    transaction,
-  });
-  if (existingMatch) return { isMatch: true, novo: null };
-
-  // Match + a conversa ligada a ele (coluna match_id).
-  const newMatch = await Match.create({ user1_id: userA, user2_id: userB }, { transaction });
-  const conversation = await Conversation.create({ match_id: newMatch.id }, { transaction });
-  console.log(`🔥 MATCH REAL & CONVERSA PRONTA: ${userA} & ${userB}`);
-  return { isMatch: true, novo: { matchId: newMatch.id, conversationId: conversation.id } };
+const responderErro = (res, error, mensagemPadrao) => {
+  if (error instanceof likes.LikeError) {
+    return res.status(error.status).json({ message: error.message, error: error.message });
+  }
+  console.error(error);
+  return res.status(500).json({ error: mensagemPadrao });
 };
 
-// T048 — socket `new_match` para os dois + push para quem foi curtido.
-// Sem await: o push roda em segundo plano e nunca quebra a curtida.
-const avisarNovoMatch = (req, novo, likerId, likedId) => {
-  if (!novo) return;
-  notifyNewMatch({
-    io: req.app.get('socketio'),
-    matchId: novo.matchId,
-    conversationId: novo.conversationId,
-    likerId,
-    likedId,
-  });
-};
-
+// Descobrir: POST /api/curtir/:usuarioId (formato de resposta mantido).
 const curtirPerfil = async (req, res) => {
-  const from_user_id = req.user.id;
-  const to_user_id = req.params.usuarioId;
-
   try {
-    const invalido = await validarAlvo(from_user_id, to_user_id, { acao: 'curtir' });
-    if (invalido) return res.status(invalido.status).json(invalido.body);
-
-    const resultado = await comTravaDoPar(from_user_id, to_user_id, async (transaction) => {
-      const jaCurtiu = await Interaction.findOne({
-        where: { from_user_id, to_user_id, type: 'like' },
-        transaction,
-      });
-      // Idempotente: repetir a curtida (retry de rede, toque duplo, baralho
-      // desatualizado) não é erro e não grava outra linha. checkMatch ainda
-      // cria o match se a 1ª tentativa tiver caído no meio.
-      if (!jaCurtiu) {
-        await Interaction.create({ from_user_id, to_user_id, type: 'like' }, { transaction });
-      }
-      const match = await checkMatch(from_user_id, to_user_id, transaction);
-      return { jaCurtiu: Boolean(jaCurtiu), ...match };
+    const r = await likes.registrarInteracao({
+      db, io: req.app.get('socketio'), fromId: req.user.id, toId: req.params.usuarioId, type: 'like', source: 'discovery',
     });
+    if (r.repetida) {
+      return res.status(200).json({ message: "Você já curtiu este perfil.", ja_curtiu: true, match: r.isMatch, data: r.isMatch || null });
+    }
+    return res.status(201).json({ message: "Interação registrada!", match: r.isMatch, data: r.isMatch || null });
+  } catch (error) {
+    return responderErro(res, error, "Erro ao processar curtida.");
+  }
+};
 
-    avisarNovoMatch(req, resultado.novo, from_user_id, to_user_id);
-
-    if (resultado.jaCurtiu) {
-      return res.status(200).json({
-        message: "Você já curtiu este perfil.",
-        ja_curtiu: true,
-        match: resultado.isMatch,
-        data: resultado.isMatch || null
+// POST /api/interactions { targetUserId, type: 'like'|'pass', source, communityId }
+const interagir = async (req, res) => {
+  const { targetUserId, type = 'like', source, communityId } = req.body || {};
+  try {
+    const r = await likes.registrarInteracao({
+      db, io: req.app.get('socketio'), fromId: req.user.id, toId: targetUserId, type, source, communityId,
+    });
+    if (type === 'pass') return res.status(r.repetida ? 200 : 201).json({ matched: false, status: 'passed' });
+    if (r.isMatch) {
+      return res.status(r.repetida ? 200 : 201).json({
+        matched: true,
+        status: 'matched',
+        match: { id: r.matchId, conversationId: r.conversationId },
+        conversationId: r.conversationId,
       });
     }
-    return res.status(201).json({
-      message: "Interação registrada!",
-      match: resultado.isMatch,
-      data: resultado.isMatch || null
-    });
-
+    return res.status(r.repetida ? 200 : 201).json({ matched: false, status: 'liked_by_me' });
   } catch (error) {
-    console.error(error);
-    return res.status(500).json({ error: "Erro ao processar curtida." });
+    return responderErro(res, error, "Erro ao registrar a interação.");
+  }
+};
+
+// GET /api/interactions/received — "Quem curtiu você".
+const recebidas = async (req, res) => {
+  try {
+    return res.status(200).json(await likes.curtidasRecebidas({ db, userId: req.user.id }));
+  } catch (error) {
+    return responderErro(res, error, "Erro ao buscar as curtidas recebidas.");
   }
 };
 
@@ -213,4 +183,4 @@ const desfazerInteracao = async (req, res) => {
   }
 };
 
-module.exports = { curtirPerfil, passarPerfil, desfazerInteracao };
+module.exports = { curtirPerfil, passarPerfil, desfazerInteracao, interagir, recebidas };
