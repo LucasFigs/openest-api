@@ -262,6 +262,8 @@ const criarEncontro = async (req, res) => {
 // Aceita o id em qualquer formato: 'sched-<n>', 'match-<uuid>', ou os ids
 // crus ('3' / '<uuid>') que o mobile enviava sem o prefixo — antes isso caía
 // fora dos dois `if` e a rota respondia 200 sem apagar nada (falha silenciosa).
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 async function resolverVinculo(rawId, userId, body = {}) {
   const id = String(rawId == null ? '' : rawId).trim();
   const semPrefixo = id.replace(/^(sched|match)-/, '');
@@ -285,8 +287,9 @@ async function resolverVinculo(rawId, userId, body = {}) {
     }
   }
 
-  // 2) Match → descobre o par pelo match.
-  if (!pedeSched && semPrefixo) {
+  // 2) Match → descobre o par pelo match. O id do match é UUID: qualquer
+  // outra coisa (ex.: "xyz") ia direto ao PostgreSQL e virava 500.
+  if (!pedeSched && UUID_RE.test(semPrefixo)) {
     const match = await Match.findOne({
       where: {
         id: semPrefixo,
@@ -301,7 +304,7 @@ async function resolverVinculo(rawId, userId, body = {}) {
 
   // 3) Último recurso: o cliente pode mandar com quem é o encontro.
   const hint = body.other_user_id || body.otherUserId;
-  if (hint) return { otherUserId: hint };
+  if (hint && UUID_RE.test(String(hint))) return { otherUserId: hint };
 
   return null;
 }
