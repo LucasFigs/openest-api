@@ -1,0 +1,359 @@
+#!/usr/bin/env node
+// Bateria de fumaça da API (HTTP + Socket.IO reais), com contas temporárias.
+//
+//   npm run smoke                      → API em http://localhost:3000
+//   npm run smoke -- http://host:porta → outra instância (ex.: o túnel)
+//
+// Cobre: health, autenticação (401), CORS + Private Network Access, perfil
+// com campos nulos/vazios (sem 500), curtidas → "Quem curtiu você" → Match
+// (sem encontro automático), conversa e mensagens, convite de encontro,
+// comunidades (Avisos só admin, Geral, adicionar Matches, eventos com
+// confirmados), eventos de socket (new_like_received, new_match,
+// join_community_group, send_community_message), ids inválidos (4xx, nunca
+// 500), troca de senha e rotas de admin. No fim apaga TUDO o que criou.
+const path = require('path');
+
+process.chdir(path.join(__dirname, '..')); // o .env da API fica aqui
+const db = require('../src/models');
+const { io: conectarSocket } = require('socket.io-client');
+
+const BASE = (process.argv[2] || process.env.SMOKE_API_URL || 'http://localhost:3000').replace(/\/+$/, '');
+const ORIGEM_VERCEL = 'https://openest-web.vercel.app';
+const SENHA = 'Smoke#1234';
+const SUFIXO = `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+
+const resultados = [];
+function check(ok, rotulo, detalhe = '') {
+  resultados.push({ ok: Boolean(ok), rotulo });
+  console.log(`${ok ? '✅' : '❌'} ${rotulo}${!ok && detalhe ? ` — ${detalhe}` : ''}`);
+  return Boolean(ok);
+}
+
+async function req(metodo, caminho, { token, body, headers = {} } = {}) {
+  const res = await fetch(`${BASE}${caminho}`, {
+    method: metodo,
+    headers: {
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...headers,
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  let json = null;
+  const texto = await res.text();
+  try { json = texto ? JSON.parse(texto) : null; } catch { json = texto; }
+  return { status: res.status, json, headers: res.headers };
+}
+const resumo = (r) => `HTTP ${r.status} ${JSON.stringify(r.json)?.slice(0, 160)}`;
+
+function socketDe(token) {
+  return new Promise((resolve, reject) => {
+    const s = conectarSocket(BASE, { auth: { token }, transports: ['websocket'], reconnection: false, timeout: 8000 });
+    s.once('connect', () => resolve(s));
+    s.once('connect_error', reject);
+  });
+}
+function esperar(socket, evento, filtro = () => true, ms = 5000) {
+  return new Promise((resolve) => {
+    const t = setTimeout(() => { socket.off(evento, ouvir); resolve(null); }, ms);
+    function ouvir(dados) {
+      if (!filtro(dados)) return;
+      clearTimeout(t);
+      socket.off(evento, ouvir);
+      resolve(dados);
+    }
+    socket.on(evento, ouvir);
+  });
+}
+const emitir = (socket, evento, dados) => new Promise((resolve) => {
+  const t = setTimeout(() => resolve({ ok: false, error: 'sem resposta (timeout)' }), 6000);
+  socket.emit(evento, dados, (resposta) => { clearTimeout(t); resolve(resposta); });
+});
+
+// Rotas reais da API (mesmas montagens do server.js).
+function listarRotas() {
+  const montagens = [
+    ['/api/events', 'eventroutes'], ['/api/communities', 'communityRoutes'], ['/api', 'conversationRoutes'],
+    ['/api', 'messageRoutes'], ['/api', 'reportRoutes'], ['/api/admin', 'adminRoutes'], ['/api/users', 'userRoutes'],
+    ['/health', 'healthRoutes'], ['/api', 'interactionRoutes'],
+  ];
+  const lista = [];
+  for (const [prefixo, arquivo] of montagens) {
+    for (const layer of require(path.join(__dirname, '..', 'src', 'routes', arquivo)).stack) {
+      if (!layer.route) continue;
+      for (const m of Object.keys(layer.route.methods)) {
+        lista.push({ metodo: m.toUpperCase(), caminho: (prefixo + layer.route.path).replace(/\/$/, '') || '/' });
+      }
+    }
+  }
+  return lista;
+}
+
+const criados = [];
+const sockets = [];
+
+async function registrar(tag) {
+  const email = `smoke-${tag}-${SUFIXO}@teste.local`;
+  const r = await req('POST', '/api/users/register', { body: { name: `Smoke ${tag}`, email, password: SENHA } });
+  if (r.json?.user?.id) criados.push(r.json.user.id);
+  check(r.status === 201 && r.json?.token, `cadastro da conta ${tag}`, resumo(r));
+  return { id: r.json?.user?.id, token: r.json?.token, email, nome: `Smoke ${tag}` };
+}
+
+async function bateria() {
+  console.log(`\n🔎 Bateria de fumaça contra ${BASE}\n`);
+
+  // ── 1. Saúde, autenticação e CORS ───────────────────────────────────────
+  check((await req('GET', '/health')).status === 200, 'GET /health responde 200');
+  const a = await registrar('A');
+  const b = await registrar('B');
+  const c = await registrar('C');
+  if (!a.token || !b.token || !c.token) throw new Error('Sem as 3 contas não dá para seguir.');
+
+  let r = await req('GET', '/api/users/perfil');
+  check(r.status === 401, 'rota protegida sem token → 401', resumo(r));
+  r = await req('GET', '/api/users/perfil', { token: 'token-invalido' });
+  check(r.status === 401, 'rota protegida com token inválido → 401', resumo(r));
+
+  r = await req('OPTIONS', '/api/communities/1', {
+    headers: {
+      Origin: ORIGEM_VERCEL,
+      'Access-Control-Request-Method': 'DELETE',
+      'Access-Control-Request-Headers': 'authorization,content-type',
+      'Access-Control-Request-Private-Network': 'true',
+    },
+  });
+  const metodos = (r.headers.get('access-control-allow-methods') || '').toUpperCase();
+  check(r.status === 204 || r.status === 200, 'preflight CORS da Vercel responde 2xx', resumo(r));
+  check(r.headers.get('access-control-allow-origin') === ORIGEM_VERCEL, 'CORS libera a origem da Vercel');
+  check(['DELETE', 'PATCH', 'OPTIONS'].every((m) => metodos.includes(m)), 'CORS permite DELETE, PATCH e OPTIONS', metodos);
+  check(r.headers.get('access-control-allow-private-network') === 'true', 'Access-Control-Allow-Private-Network: true');
+  r = await req('OPTIONS', '/api/communities/1', { headers: { Origin: 'https://site-malicioso.example', 'Access-Control-Request-Method': 'GET' } });
+  check(!r.headers.get('access-control-allow-origin'), 'origem desconhecida não recebe CORS');
+
+  // ── 2. Perfil com campos nulos/vazios (nunca 500) ───────────────────────
+  const casosPerfil = [
+    [{ bio: null }, 200, 'bio nula'],
+    [{ bio: '' }, 200, 'bio vazia'],
+    [{ photos: [] }, 200, 'galeria vazia'],
+    [{ photos: null }, 400, 'photos nulo'],
+    [{ name: '' }, 400, 'nome vazio'],
+    [{ name: null }, 400, 'nome nulo'],
+    [{ birth_date: 'abc' }, 400, 'data de nascimento inválida'],
+    [{}, 400, 'corpo vazio'],
+    [{ birth_date: '1995-05-10', gender: 'Mulher', status_relacionamento: 'casal', bio: 'Perfil de teste' }, 200, 'perfil completo'],
+  ];
+  for (const [body, esperado, rotulo] of casosPerfil) {
+    r = await req('PUT', '/api/users/perfil', { token: a.token, body });
+    check(r.status === esperado, `PUT /perfil: ${rotulo} → ${esperado}`, resumo(r));
+  }
+  r = await req('PATCH', '/api/users/perfil', { token: a.token, body: { modo_discreto: false } });
+  check(r.status === 200, 'PATCH /perfil (modo discreto) → 200', resumo(r));
+  r = await req('GET', '/api/users/perfil', { token: a.token });
+  check(r.status === 200 && !('password_hash' in (r.json || {})) && 'verificado' in (r.json || {}), 'GET /perfil sem senha e com o campo verificado', resumo(r));
+  r = await req('POST', '/api/users/upload-photo', { token: a.token, body: {} });
+  check(r.status === 400, 'upload de foto sem arquivo → 400 (não 500)', resumo(r));
+  r = await req('POST', '/api/users/verify-photo', { token: a.token, body: {} });
+  check(r.status === 400, 'verificação por selfie sem arquivo → 400 (rota existe)', resumo(r));
+  r = await req('GET', '/api/users/buscar', { token: a.token });
+  check(r.status === 200, 'GET /users/buscar (Descobrir) → 200', resumo(r));
+
+  // ── 3. Sockets + curtidas → Quem curtiu você → Match ────────────────────
+  const sa = await socketDe(a.token); sockets.push(sa);
+  const sb = await socketDe(b.token); sockets.push(sb);
+  check(sa.connected && sb.connected, 'Socket.IO conecta com o JWT');
+
+  const avisoCurtida = esperar(sb, 'new_like_received', (d) => d?.fromUser?.id === c.id);
+  r = await req('POST', '/api/interactions', { token: c.token, body: { targetUserId: b.id, type: 'like', source: null, communityId: null } });
+  check(r.status === 201 && r.json?.matched === false, 'curtir com source/communityId nulos → 201', resumo(r));
+  check(Boolean(await avisoCurtida), 'socket new_like_received chega para quem foi curtido');
+
+  r = await req('POST', '/api/interactions', { token: a.token, body: { targetUserId: b.id } });
+  check(r.status === 201 && r.json?.status === 'liked_by_me', 'A curte B → liked_by_me', resumo(r));
+  r = await req('GET', '/api/interactions/received', { token: b.token });
+  const recebidas = r.json?.likes || [];
+  check(r.status === 200 && recebidas.some((l) => l.id === a.id) && recebidas.some((l) => l.id === c.id), 'GET /interactions/received lista A e C', resumo(r));
+  r = await req('GET', `/api/users/${a.id}`, { token: b.token });
+  check(r.status === 200 && r.json?.relationshipWithMe === 'liked_me' && Array.isArray(r.json?.photos), 'GET /users/:id → relationshipWithMe liked_me', resumo(r));
+
+  const matchA = esperar(sa, 'new_match');
+  const matchB = esperar(sb, 'new_match');
+  r = await req('POST', '/api/interactions', { token: b.token, body: { targetUserId: a.id, type: 'like' } });
+  const conversationId = r.json?.conversationId;
+  check(r.status === 201 && r.json?.matched === true && conversationId, 'B curte A de volta → Match com conversa', resumo(r));
+  const [ma, mb] = await Promise.all([matchA, matchB]);
+  check(ma && mb, 'socket new_match chega para os dois');
+
+  for (const [quem, u, outro] of [['A', a, b], ['B', b, a]]) {
+    r = await req('GET', '/api/events/meus-encontros', { token: u.token });
+    check(r.status === 200 && Array.isArray(r.json) && !r.json.some((e) => e.otherUserId === outro.id), `Match não cria encontro em Encontros (${quem})`, resumo(r));
+  }
+
+  // ── 4. Conversa, mensagens e convite ────────────────────────────────────
+  r = await req('GET', '/api/conversas', { token: a.token });
+  check(r.status === 200 && JSON.stringify(r.json).includes(String(conversationId)), 'GET /conversas inclui a conversa do Match', resumo(r));
+  r = await req('GET', `/api/conversas/${conversationId}/perfil`, { token: a.token });
+  check(r.status === 200 && Array.isArray(r.json?.other_user?.photos), 'GET /conversas/:id/perfil (painel/Stories)', resumo(r));
+  r = await req('POST', '/api/mensagens', { token: a.token, body: { conversation_id: conversationId, content: 'Oi! (smoke)' } });
+  check(r.status === 201 || r.status === 200, 'POST /mensagens (REST)', resumo(r));
+  const idComum = r.json?.id ?? r.json?.message?.id ?? r.json?.data?.id;
+  if (idComum) {
+    r = await req('POST', `/api/mensagens/${idComum}/responder`, { token: b.token, body: { resposta: 'recusado' } });
+    check(r.status === 409, 'responder convite numa mensagem comum → 409 (não sobrescreve)', resumo(r));
+    r = await req('POST', `/api/mensagens/${idComum}/responder`, { token: b.token, body: {} });
+    check(r.status === 400, 'responder convite sem resposta → 400', resumo(r));
+  } else {
+    check(false, 'POST /mensagens devolve o id da mensagem', resumo(r));
+  }
+  r = await req('GET', `/api/${conversationId}/mensagens`, { token: b.token });
+  check(r.status === 200 && JSON.stringify(r.json).includes('Oi! (smoke)'), 'GET /:id/mensagens traz a mensagem', resumo(r));
+  r = await req('POST', `/api/conversas/${conversationId}/ler`, { token: b.token });
+  check(r.status === 200, 'POST /conversas/:id/ler', resumo(r));
+
+  const quando = new Date(Date.now() + 3 * 86400000).toISOString();
+  r = await req('POST', '/api/mensagens', {
+    token: a.token,
+    body: { conversation_id: conversationId, content: `[CONVITE_EVENTO]${JSON.stringify({ titulo: 'Jantar smoke', scheduled_at: quando, local: 'Centro' })}` },
+  });
+  const conviteId = r.json?.id ?? r.json?.message?.id ?? r.json?.data?.id;
+  r = await req('GET', '/api/events/meus-encontros', { token: a.token });
+  const cardConvite = (r.json || []).find((e) => e.tipo === 'convite' && e.otherUserId === b.id);
+  check(cardConvite && cardConvite.confirmation === 'waiting_them', 'convite no chat vira card "Convite enviado"', resumo(r));
+  if (cardConvite) {
+    r = await req('DELETE', `/api/events/cancelar/${cardConvite.id}`, { token: a.token });
+    check(r.status === 200 && r.json?.status === 'cancelado', 'cancelar convite → 200 (match continua)', resumo(r));
+    r = await req('GET', '/api/conversas', { token: a.token });
+    check(JSON.stringify(r.json).includes(String(conversationId)), 'depois de cancelar o convite a conversa segue lá');
+  }
+  void conviteId;
+
+  // ── 5. Comunidades ──────────────────────────────────────────────────────
+  r = await req('POST', '/api/communities', { token: a.token, body: { name: `Smoke ${SUFIXO}`, category: 'Geral', privacy: 'approval', description: null, initialMemberIds: [b.id] } });
+  const com = r.json;
+  check(r.status === 201 && com?.announcements?.name === 'Avisos' && com?.groups?.some((g) => g.name === 'Geral'), 'criar comunidade gera Avisos + Geral (descrição nula ok)', resumo(r));
+  const avisosId = com?.announcements?.id;
+  const geralId = com?.groups?.find((g) => g.name === 'Geral')?.id;
+
+  r = await req('POST', `/api/communities/${com.id}/groups/${avisosId}/messages`, { token: b.token, body: { content: 'posso?' } });
+  check(r.status === 403, 'Avisos: membro comum NÃO envia pelo REST → 403', resumo(r));
+  r = await req('POST', `/api/communities/${com.id}/groups/${avisosId}/messages`, { token: a.token, body: { content: 'Bem-vindos (smoke)' } });
+  check(r.status === 201 || r.status === 200, 'Avisos: admin envia', resumo(r));
+
+  let ack = await emitir(sb, 'join_community_group', avisosId);
+  check(ack?.ok === true && ack?.can_send === false, 'socket join_community_group: Avisos sem permissão de envio', JSON.stringify(ack));
+  ack = await emitir(sb, 'send_community_message', { group_id: avisosId, content: 'furando o Avisos' });
+  check(ack?.ok === false, 'socket send_community_message no Avisos (não admin) é bloqueado', JSON.stringify(ack));
+  await emitir(sa, 'join_community_group', geralId);
+  await emitir(sb, 'join_community_group', geralId);
+  const chegou = esperar(sa, 'new_community_message', (d) => (d?.content || d?.message?.content) === 'Oi Geral (smoke)');
+  ack = await emitir(sb, 'send_community_message', { group_id: geralId, content: 'Oi Geral (smoke)' });
+  check(ack?.ok === true, 'socket send_community_message no Geral', JSON.stringify(ack));
+  check(Boolean(await chegou), 'socket new_community_message chega para os outros membros');
+
+  r = await req('GET', `/api/communities/${com.id}/eligible-matches`, { token: a.token });
+  check(r.status === 200 && Array.isArray(r.json?.matches) && !r.json.matches.some((m) => m.id === b.id), 'eligible-matches não repete quem já é membro', resumo(r));
+  r = await req('POST', `/api/communities/${com.id}/members/from-matches`, { token: a.token, body: { userIds: [c.id] } });
+  check(r.status === 400, 'from-matches recusa quem não é Match → 400', resumo(r));
+  r = await req('POST', `/api/communities/${com.id}/members/from-matches`, { token: a.token, body: { userIds: [] } });
+  check(r.status >= 400 && r.status < 500, 'from-matches com lista vazia → 4xx', resumo(r));
+
+  const amanha = new Date(Date.now() + 86400000).toISOString();
+  r = await req('POST', `/api/communities/${com.id}/events`, { token: a.token, body: { title: 'Evento smoke', event_date: amanha, location: null, description: null } });
+  const evento = r.json;
+  check(r.status === 201 && evento?.confirmedCount === 1, 'criar evento (campos opcionais nulos) → quem cria já vai', resumo(r));
+  r = await req('POST', `/api/communities/${com.id}/events/${evento?.id}/rsvp`, { token: b.token, body: { going: true } });
+  check(r.status === 200 && r.json?.confirmedUsers?.length === 2, 'RSVP devolve confirmedUsers (2)', resumo(r));
+  r = await req('GET', '/api/events/meus-encontros', { token: b.token });
+  const doEvento = (r.json || []).find((e) => e.id === `comm-${evento?.id}`);
+  check(doEvento && doEvento.confirmedCount === 2, 'evento de comunidade aparece em Encontros com confirmados', resumo(r));
+
+  // ── 6. Ids inválidos e corpos ruins (4xx, nunca 500) ────────────────────
+  const invalidos = [
+    ['GET', '/api/users/nao-e-uuid', undefined],
+    ['GET', '/api/communities/abc', undefined],
+    ['GET', '/api/communities/999999999', undefined],
+    ['GET', '/api/conversas/abc/perfil', undefined],
+    ['GET', '/api/abc/mensagens', undefined],
+    ['DELETE', '/api/events/cancelar/xyz', undefined],
+    ['DELETE', '/api/events/cancelar/convite-999999999', undefined],
+    ['DELETE', '/api/events/cancelar/xyz', { other_user_id: 'abc' }],
+    ['POST', '/api/interactions', { targetUserId: 'x' }],
+    ['POST', '/api/interactions', {}],
+    ['POST', '/api/interactions', { targetUserId: a.id, type: 'super' }],
+    ['POST', '/api/mensagens', { conversation_id: null, content: null }],
+    ['POST', '/api/denunciar', { reported_id: 'x', reason: '' }],
+    ['POST', '/api/communities', { name: null }],
+  ];
+  for (const [metodo, caminho, body] of invalidos) {
+    r = await req(metodo, caminho, { token: a.token, body });
+    check(r.status >= 400 && r.status < 500, `${metodo} ${caminho}${body ? ' ' + JSON.stringify(body) : ''} → 4xx`, resumo(r));
+  }
+  // Varredura: TODAS as rotas com ids inválidos, UUID inexistente e corpo
+  // vazio. Nenhuma pode responder 5xx. (Só a exclusão de conta fica de fora.)
+  const rotas = listarRotas().filter((rt) => !(rt.metodo === 'DELETE' && rt.caminho === '/api/users/conta'));
+  const uuidQualquer = '00000000-0000-4000-8000-000000000000';
+  const quebradas = [];
+  for (const rt of rotas) {
+    for (const valor of ['abc', '0', uuidQualquer]) {
+      const caminho = rt.caminho.replace(/:[^/]+/g, valor);
+      const resp = await req(rt.metodo, caminho, { token: a.token, body: rt.metodo === 'GET' ? undefined : {} });
+      if (resp.status >= 500) quebradas.push(`${rt.metodo} ${caminho} → ${resp.status}`);
+      if (!rt.caminho.includes(':')) break;
+    }
+  }
+  check(quebradas.length === 0, `varredura de ${rotas.length} rotas (ids inválidos, UUID inexistente, corpo vazio): nenhum 5xx`, quebradas.join(' | '));
+
+  r = await req('GET', '/api/admin/kpis/usuarios', { token: a.token });
+  check(r.status === 403, 'rota de admin com conta comum → 403', resumo(r));
+
+  // ── 7. Troca de senha ───────────────────────────────────────────────────
+  r = await req('PATCH', '/api/users/change-password', { token: c.token, body: { currentPassword: 'errada', newPassword: 'NovaSenha#1' } });
+  check(r.status === 400, 'trocar senha com a senha atual errada → 400', resumo(r));
+  r = await req('PATCH', '/api/users/change-password', { token: c.token, body: { currentPassword: SENHA, newPassword: '123' } });
+  check(r.status === 400, 'trocar senha por uma curta demais → 400', resumo(r));
+  r = await req('PATCH', '/api/users/change-password', { token: c.token, body: { currentPassword: SENHA, newPassword: 'NovaSenha#1' } });
+  check(r.status === 200, 'trocar senha → 200', resumo(r));
+  r = await req('POST', '/api/users/login', { body: { email: c.email, password: 'NovaSenha#1' } });
+  check(r.status === 200 && r.json?.token, 'login com a senha nova', resumo(r));
+  r = await req('POST', '/api/users/login', { body: { email: c.email, password: SENHA } });
+  check(r.status === 401, 'senha antiga não entra mais', resumo(r));
+}
+
+async function limpar() {
+  sockets.forEach((s) => s.disconnect());
+  if (!criados.length) return;
+  const { Op } = db.Sequelize;
+  const ids = criados;
+  const matches = await db.Match.findAll({ where: { [Op.or]: [{ user1_id: ids }, { user2_id: ids }] }, attributes: ['id'] });
+  const conversas = matches.length
+    ? await db.Conversation.findAll({ where: { match_id: matches.map((m) => m.id) }, attributes: ['id'] })
+    : [];
+  const convIds = conversas.map((cv) => cv.id);
+  await db.Message.destroy({ where: { [Op.or]: [{ sender_id: ids }, ...(convIds.length ? [{ conversation_id: convIds }] : [])] } });
+  await db.sequelize.query('DELETE FROM scheduled_events WHERE created_by IN (:ids) OR other_user_id IN (:ids)', { replacements: { ids } }).catch(() => {});
+  await db.Interaction.destroy({ where: { [Op.or]: [{ from_user_id: ids }, { to_user_id: ids }] } });
+  if (db.Community) await db.Community.destroy({ where: { creator_id: ids } });
+  if (db.CommunityMember) await db.CommunityMember.destroy({ where: { user_id: ids } });
+  if (db.Report) await db.Report.destroy({ where: { [Op.or]: [{ reporter_id: ids }, { reported_id: ids }] } }).catch(() => {});
+  if (db.PushToken) await db.PushToken.destroy({ where: { user_id: ids } }).catch(() => {});
+  if (convIds.length) await db.Conversation.destroy({ where: { id: convIds } });
+  await db.Match.destroy({ where: { [Op.or]: [{ user1_id: ids }, { user2_id: ids }] } });
+  await db.User.destroy({ where: { id: ids }, force: true });
+  console.log(`\n🧹 Limpeza: ${ids.length} contas temporárias e tudo o que elas criaram foram apagados.`);
+}
+
+(async () => {
+  let codigo = 0;
+  try {
+    await bateria();
+  } catch (error) {
+    check(false, 'bateria interrompida', error.message);
+  } finally {
+    try { await limpar(); } catch (error) { console.error('⚠️ Falha na limpeza:', error.message); codigo = 1; }
+    await db.sequelize.close().catch(() => {});
+  }
+  const falhas = resultados.filter((x) => !x.ok);
+  console.log(`\n${falhas.length ? '❌' : '✅'} ${resultados.length - falhas.length}/${resultados.length} verificações passaram.`);
+  falhas.forEach((f) => console.log(`   • ${f.rotulo}`));
+  process.exit(falhas.length || codigo ? 1 : 0);
+})();
