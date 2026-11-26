@@ -585,6 +585,11 @@ const deleteAccount = async (req, res) => {
           .catch((err) => console.error('Erro ao sair da comunidade na exclusão de conta:', err.message));
       }
     }
+    // Encerra os Matches da pessoa (conversa, mensagens, encontros) e tira as
+    // curtidas dela — sem isso quem ficava via um "Usuário" fantasma em
+    // Conversas e o convite dela em Encontros.
+    const io = req.app && typeof req.app.get === 'function' ? req.app.get('socketio') : null;
+    await require('../services/accountCleanup').encerrarVinculosDaConta({ db, io, userId, destroyMedia });
     await user.destroy();
 
     return res.status(200).json({ message: 'Sua conta foi excluída e seus dados anonimizados com sucesso.' });
