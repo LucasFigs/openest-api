@@ -27,7 +27,11 @@ const app = express();
 
 // Atrás de túnel reverso (Cloudflare Tunnel / ngrok): usa o IP real do
 // cliente (X-Forwarded-For) no rate limit e o protocolo https do túnel.
-app.set("trust proxy", 1);
+// Só confia no X-Forwarded-For quando quem conecta é o PRÓPRIO notebook
+// (cloudflared/ngrok rodam aqui). Com `1`, qualquer aparelho do mesmo Wi-Fi
+// que acessasse a porta 3000 direto podia inventar um IP por tentativa e
+// escapar do limite de força bruta do login.
+app.set("trust proxy", "loopback");
 
 // SEGURANÇA E CONFIGURAÇÕES
 app.use(helmet());
