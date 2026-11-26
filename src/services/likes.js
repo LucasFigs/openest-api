@@ -63,6 +63,21 @@ async function checarMatch(db, a, b, transaction) {
   return { isMatch: true, novo: { matchId: match.id, conversationId: conversa.id }, matchId: match.id, conversationId: conversa.id };
 }
 
+// Uma curtida recebida está PENDENTE enquanto eu não respondi a ela: não há
+// match, não curti a pessoa e não a passei DEPOIS da curtida. Um "passar"
+// antigo (ex.: no Descobrir) não esconde uma curtida nova feita depois
+// (ex.: pela comunidade).
+const respondeuDepois = (resposta, curtida) =>
+  resposta.type === 'like' || new Date(resposta.createdAt || resposta.created_at) >= new Date(curtida.createdAt || curtida.created_at);
+
+// Marca uma interação como "agora" (repetir passar/curtir renova a resposta).
+async function renovar(db, interacao, extra, transaction) {
+  await db.sequelize.query(
+    'UPDATE interactions SET created_at = NOW(), updated_at = NOW(), source = COALESCE(:source, source), community_id = :communityId WHERE id = :id',
+    { replacements: { id: interacao.id, source: extra.source || null, communityId: extra.communityId || null }, transaction }
+  );
+}
+
 // Quantas curtidas aguardam resposta (badge "Quem curtiu você").
 async function contarRecebidas(db, userId) {
   const [linha] = await db.sequelize.query(
@@ -70,7 +85,8 @@ async function contarRecebidas(db, userId) {
        FROM interactions i
        JOIN "Users" u ON u.id = i.from_user_id AND COALESCE(u.is_banned, false) = false
       WHERE i.to_user_id = :userId AND i.type = 'like'
-        AND NOT EXISTS (SELECT 1 FROM interactions r WHERE r.from_user_id = :userId AND r.to_user_id = i.from_user_id)
+        AND NOT EXISTS (SELECT 1 FROM interactions r WHERE r.from_user_id = :userId AND r.to_user_id = i.from_user_id
+                          AND (r.type = 'like' OR r.created_at >= i.created_at))
         AND NOT EXISTS (SELECT 1 FROM matches m WHERE (m.user1_id = :userId AND m.user2_id = i.from_user_id)
                                                  OR (m.user2_id = :userId AND m.user1_id = i.from_user_id))`,
     { replacements: { userId }, type: db.sequelize.QueryTypes.SELECT }
@@ -98,7 +114,9 @@ async function avisarCurtida({ db, io, fromId, toId, source, comunidade }) {
   }
 }
 
-// Curtir ou passar. Idempotente: repetir não grava outra linha nem avisa de novo.
+// Curtir ou passar. Idempotente: repetir não grava outra linha nem avisa de
+// novo — exceto quando a outra pessoa me passou depois da minha curtida:
+// curtir de novo renova a curtida (volta para o "Quem curtiu você" dela).
 async function registrarInteracao({ db, io, fromId, toId, type = 'like', source, communityId }) {
   if (!['like', 'pass'].includes(type)) falha(400, "O tipo precisa ser 'like' ou 'pass'.");
   await validarAlvo(db, fromId, toId, type === 'like' ? 'curtir' : 'passar');
@@ -107,13 +125,26 @@ async function registrarInteracao({ db, io, fromId, toId, type = 'like', source,
 
   const resultado = await comTravaDoPar(fromId, toId, async (transaction) => {
     const existente = await db.Interaction.findOne({ where: { from_user_id: fromId, to_user_id: toId, type }, transaction });
+    let repetida = Boolean(existente);
     if (!existente) {
       await db.Interaction.create({
         from_user_id: fromId, to_user_id: toId, type, source: origem, community_id: comunidade?.id || null,
       }, { transaction });
+    } else if (type === 'pass') {
+      // Passar de novo vale como resposta nova (tira a curtida mais recente da lista).
+      await renovar(db, existente, { source: origem, communityId: comunidade?.id || null }, transaction);
+    } else {
+      const passouDepois = await db.Interaction.findOne({
+        where: { from_user_id: toId, to_user_id: fromId, type: 'pass', createdAt: { [Op.gte]: existente.createdAt } },
+        transaction,
+      });
+      if (passouDepois) {
+        await renovar(db, existente, { source: origem, communityId: comunidade?.id || null }, transaction);
+        repetida = false;
+      }
     }
-    if (type === 'pass') return { repetida: Boolean(existente), isMatch: false, novo: null };
-    return { repetida: Boolean(existente), ...(await checarMatch(db, fromId, toId, transaction)) };
+    if (type === 'pass') return { repetida, isMatch: false, novo: null };
+    return { repetida, ...(await checarMatch(db, fromId, toId, transaction)) };
   });
 
   if (type === 'like') {
@@ -195,21 +226,19 @@ async function curtidasRecebidas({ db, userId }) {
   if (!autores.length) return { count: 0, likes: [] };
 
   const [respondidas, matches] = await Promise.all([
-    db.Interaction.findAll({ where: { from_user_id: userId, to_user_id: autores }, attributes: ['to_user_id'] }),
+    db.Interaction.findAll({ where: { from_user_id: userId, to_user_id: autores }, attributes: ['to_user_id', 'type', 'createdAt'] }),
     db.Match.findAll({
       where: { [Op.or]: [{ user1_id: userId, user2_id: autores }, { user2_id: userId, user1_id: autores }] },
       attributes: ['user1_id', 'user2_id'],
     }),
   ]);
-  const fora = new Set([
-    ...respondidas.map((r) => String(r.to_user_id)),
-    ...matches.map((m) => String(String(m.user1_id) === String(userId) ? m.user2_id : m.user1_id)),
-  ]);
+  const comMatch = new Set(matches.map((m) => String(String(m.user1_id) === String(userId) ? m.user2_id : m.user1_id)));
+  const respondi = (c) => respondidas.some((r) => String(r.to_user_id) === String(c.from_user_id) && respondeuDepois(r, c));
 
   const vistos = new Set();
   const pendentes = curtidas.filter((c) => {
     const id = String(c.from_user_id);
-    if (fora.has(id) || vistos.has(id) || c.sender?.is_banned) return false;
+    if (comMatch.has(id) || vistos.has(id) || c.sender?.is_banned || respondi(c)) return false;
     vistos.add(id);
     return true;
   });

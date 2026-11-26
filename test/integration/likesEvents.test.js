@@ -235,3 +235,45 @@ test('Encontros: comunidade com confirmados; 1:1 com participantes e quem confir
   assert.equal(agendado.confirmedCount, 2);
   await db.sequelize.query('DELETE FROM scheduled_events WHERE created_by = :a OR other_user_id = :a', { replacements: { a: ana.id } });
 });
+
+test('passar ANTES não esconde uma curtida nova; passar de novo tira; curtir de novo volta', async () => {
+  const leandro = await usuario('Leandro');
+  const tres = await usuario('Tres');
+  await svc.entrar({ db, communityId: comunidade.id, userId: leandro.id });
+  await svc.entrar({ db, communityId: comunidade.id, userId: tres.id });
+
+  // Dia 1: Leandro passa o Tres no Descobrir.
+  await chamar(interactionController.passarPerfil, leandro.id, { params: { usuarioId: tres.id } });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Dia 2: Tres curte o Leandro pela comunidade → aparece para o Leandro.
+  const io = fakeIo();
+  await chamar(interactionController.interagir, tres.id, { io, body: { targetUserId: leandro.id, source: 'community', communityId: comunidade.id } });
+  await aguardarAvisos();
+  assert.equal(io.doEvento('new_like_received')[0].dados.count, 1);
+  let lista = (await chamar(interactionController.recebidas, leandro.id)).body;
+  assert.deepEqual(lista.likes.map((l) => [l.name, l.communityName]), [['Tres', 'Liberais de Olinda']]);
+  const perfil = await chamar(userController.perfilDeUsuario, leandro.id, { params: { id: tres.id } });
+  assert.equal(perfil.body.relationshipWithMe, 'liked_me');
+
+  // Leandro passa de novo → sai da lista.
+  await new Promise((r) => setTimeout(r, 20));
+  await chamar(interactionController.interagir, leandro.id, { body: { targetUserId: tres.id, type: 'pass' } });
+  lista = (await chamar(interactionController.recebidas, leandro.id)).body;
+  assert.equal(lista.count, 0);
+
+  // Tres curte de novo (outra comunidade/momento) → volta e avisa de novo.
+  await new Promise((r) => setTimeout(r, 20));
+  const io2 = fakeIo();
+  const res = await chamar(interactionController.interagir, tres.id, { io: io2, body: { targetUserId: leandro.id, source: 'community', communityId: comunidade.id } });
+  assert.equal(res.statusCode, 201);
+  await aguardarAvisos();
+  assert.equal(io2.doEvento('new_like_received').length, 1);
+  assert.equal((await chamar(interactionController.recebidas, leandro.id)).body.count, 1);
+  assert.equal(await db.Interaction.count({ where: { from_user_id: tres.id, to_user_id: leandro.id } }), 1);
+
+  // Leandro curte de volta → Match (a passada antiga não atrapalha).
+  const match = await chamar(interactionController.interagir, leandro.id, { body: { targetUserId: tres.id } });
+  assert.equal(match.body.matched, true);
+  assert.equal((await chamar(interactionController.recebidas, leandro.id)).body.count, 0);
+});

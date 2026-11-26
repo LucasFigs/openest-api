@@ -125,6 +125,46 @@ function getLanAddresses() {
     .map((iface) => iface.address);
 }
 
+// Porta ocupada ao reiniciar (nodemon no Windows): o processo anterior ainda
+// está soltando a porta. Em vez de cair com EADDRINUSE, espera e tenta de novo.
+const TENTATIVAS_PORTA = 20;
+const ESPERA_PORTA_MS = 500;
+function escutar(tentativa = 1) {
+  const aoFalhar = (err) => {
+    if (err.code === "EADDRINUSE" && tentativa < TENTATIVAS_PORTA) {
+      if (tentativa === 1) console.warn(`⏳ Porta ${PORT} ainda ocupada (reinício anterior); tentando de novo…`);
+      setTimeout(() => escutar(tentativa + 1), ESPERA_PORTA_MS);
+      return;
+    }
+    if (err.code === "EADDRINUSE") {
+      console.error(`❌ A porta ${PORT} continua em uso por outro processo. Feche a outra API (ou use PORT=outra) e rode de novo.`);
+    } else {
+      console.error("❌ Erro ao abrir a porta:", err);
+    }
+    process.exit(1);
+  };
+  server.once("error", aoFalhar);
+  server.listen(PORT, HOST, () => {
+    server.off("error", aoFalhar);
+    console.log(`🚀 Openest API com WebSockets rodando em http://localhost:${PORT}`);
+    getLanAddresses().forEach((ip) => {
+      console.log(`📱 Na rede local (mobile): http://${ip}:${PORT}`);
+    });
+  });
+}
+
+// Encerramento limpo (Ctrl+C, nodemon reiniciando): solta a porta antes de sair.
+let encerrando = false;
+function encerrar(sinal) {
+  if (encerrando) return;
+  encerrando = true;
+  console.log(`👋 Encerrando a API (${sinal})…`);
+  io.close();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1500).unref();
+}
+["SIGINT", "SIGTERM", "SIGUSR2"].forEach((sinal) => process.once(sinal, () => encerrar(sinal)));
+
 // Sincronização e Início do Servidor
 db.sequelize
   .authenticate()
@@ -134,13 +174,7 @@ db.sequelize
   })
   .then(() => {
     console.log("✅ Tabelas sincronizadas: OK");
-    // 'server.listen' em vez de 'app.listen'
-    server.listen(PORT, HOST, () => {
-      console.log(`🚀 Openest API com WebSockets rodando em http://localhost:${PORT}`);
-      getLanAddresses().forEach((ip) => {
-        console.log(`📱 Na rede local (mobile): http://${ip}:${PORT}`);
-      });
-    });
+    escutar();
   })
   .catch((err) => {
     console.error("❌ Erro ao iniciar servidor:", err);
