@@ -321,6 +321,62 @@ test('subgrupos: só admin cria; membro entra/sai; ninguém sai do Avisos', asyn
   assert.equal(res.statusCode, 400);
 });
 
+test('membros do subgrupo (toque no nome do grupo): admins primeiro, perfil resumido e só para quem está no grupo', async () => {
+  await bia.update({ photos: ['https://res.cloudinary.com/x/bia.jpg', 'https://res.cloudinary.com/x/bia2.jpg'] });
+  const c = await svc.criarComunidade({ db, actorId: ana.id, data: { name: 'Membros do grupo', initialMemberIds: [bia.id, caio.id] } });
+  const geral = await db.CommunityGroup.findOne({ where: { community_id: c.id, name: 'Geral' } });
+  const p = { id: String(c.id) };
+
+  let res = await chamar(controller.membrosDoGrupo, bia.id, { params: { ...p, groupId: String(geral.id) } });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body.community, { id: c.id, name: 'Membros do grupo' });
+  assert.equal(res.body.group.name, 'Geral');
+  assert.equal(res.body.group.member_count, 3);
+  assert.deepEqual(res.body.members.map((m) => m.name), ['Ana', 'Bia', 'Caio'], 'admin primeiro, depois em ordem alfabética');
+  const [doAna, daBia] = res.body.members;
+  assert.equal(doAna.role, 'admin');
+  assert.equal(doAna.relationship_label, 'Casal');
+  assert.equal(daBia.role, 'member');
+  assert.equal(daBia.relationship_status, 'individual');
+  assert.equal(daBia.relationship_label, 'Individual');
+  assert.equal(daBia.avatar, 'https://res.cloudinary.com/x/bia.jpg');
+  assert.deepEqual(daBia.photos, ['https://res.cloudinary.com/x/bia.jpg', 'https://res.cloudinary.com/x/bia2.jpg'], 'fotos para os Stories');
+  assert.equal(daBia.partner, null, 'um perfil "Casal" é uma conta só');
+  for (const m of res.body.members) {
+    assert.deepEqual(Object.keys(m).sort(), ['avatar', 'gender', 'id', 'joined_at', 'name', 'partner', 'photos', 'relationship_label', 'relationship_status', 'role'].sort());
+    assert.ok(m.joined_at, 'traz quando entrou no grupo');
+  }
+
+  // O cabeçalho do chat já recebe a contagem junto com as mensagens.
+  res = await chamar(controller.mensagens, caio.id, { params: { ...p, groupId: String(geral.id) } });
+  assert.equal(res.body.group.member_count, 3);
+
+  // Grupo criado depois: só quem entrou nele aparece (e só eles veem a lista).
+  res = await chamar(controller.criarGrupo, ana.id, { params: p, body: { name: 'Casais' } });
+  const casais = res.body;
+  await chamar(controller.entrarNoGrupo, bia.id, { params: { ...p, groupId: String(casais.id) } });
+  res = await chamar(controller.membrosDoGrupo, ana.id, { params: { ...p, groupId: String(casais.id) } });
+  assert.deepEqual(res.body.members.map((m) => m.name), ['Ana', 'Bia']);
+  res = await chamar(controller.membrosDoGrupo, caio.id, { params: { ...p, groupId: String(casais.id) } });
+  assert.equal(res.statusCode, 403, 'quem não está no grupo não vê os membros');
+  res = await chamar(controller.membrosDoGrupo, duda.id, { params: { ...p, groupId: String(geral.id) } });
+  assert.equal(res.statusCode, 403, 'quem não está na comunidade não vê os membros');
+
+  // Grupo de OUTRA comunidade, id inválido ou inexistente → 404.
+  const outra = await svc.criarComunidade({ db, actorId: bia.id, data: { name: 'Outra comunidade' } });
+  const geralDaOutra = await db.CommunityGroup.findOne({ where: { community_id: outra.id, name: 'Geral' } });
+  for (const groupId of [String(geralDaOutra.id), 'xyz', '0', '999999999']) {
+    res = await chamar(controller.membrosDoGrupo, bia.id, { params: { ...p, groupId } });
+    assert.equal(res.statusCode, 404, groupId);
+  }
+
+  // Quem sai da comunidade sai também da lista (e da contagem).
+  await svc.sair({ db, communityId: c.id, userId: caio.id });
+  res = await chamar(controller.membrosDoGrupo, bia.id, { params: { ...p, groupId: String(geral.id) } });
+  assert.deepEqual(res.body.members.map((m) => m.name), ['Ana', 'Bia']);
+  assert.equal(res.body.group.member_count, 2);
+});
+
 test('mensagens: remetente com badge do perfil, citação só do mesmo grupo e visualização única', async () => {
   const c = await svc.criarComunidade({ db, actorId: ana.id, data: { name: 'Mensagens', initialMemberIds: [bia.id, caio.id] } });
   const geral = await db.CommunityGroup.findOne({ where: { community_id: c.id, name: 'Geral' } });
@@ -415,11 +471,22 @@ test('eventos: próximos/anteriores, presença e sincronização com Encontros',
   assert.equal(card.local, 'Boa Viagem');
 
   // …e "Desistir" ali cancela só a presença.
-  res = await chamar(eventController.cancelarEvento, ana.id, { params: { id: `comm-${evento.id}` } });
+  const io = fakeIo();
+  res = await chamar(eventController.cancelarEvento, ana.id, { io, params: { id: `comm-${evento.id}` } });
   assert.equal(res.statusCode, 200);
   const depois = await chamar(eventController.meusEncontros, ana.id);
   assert.ok(!depois.body.some((e) => e.id === `comm-${evento.id}`));
   assert.ok(await db.CommunityEvent.findByPk(evento.id), 'o evento continua para os outros');
+  // Só a presença: a participação na comunidade e os Matches não mudam.
+  const membro = await db.CommunityMember.findOne({ where: { community_id: c.id, user_id: ana.id } });
+  assert.equal(membro?.status, 'active', 'continua na comunidade');
+  assert.equal(membro.role, 'admin', 'e com o mesmo papel');
+  assert.equal(await db.Match.count({
+    where: { [Op.or]: [{ user1_id: ana.id, user2_id: bia.id }, { user1_id: bia.id, user2_id: ana.id }] },
+  }), 1, 'o Match com a Bia continua');
+  const [aviso] = io.doEvento('community_event_updated');
+  assert.equal(aviso?.dados.going_count, 1, 'quem está na comunidade vê a contagem cair');
+  assert.deepEqual(aviso.salas, [`community_${c.id}`]);
 
   // Quem não participa da comunidade não vê nem confirma.
   res = await chamar(controller.eventos, duda.id, { params: p });

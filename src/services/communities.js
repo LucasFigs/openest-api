@@ -13,7 +13,7 @@
 //   user:<id>             sala pessoal (avisos de "você foi adicionado")
 const { Op } = require('sequelize');
 const { CATEGORIES, PRIVACIES } = require('../models/community');
-const { rotuloDoFormato } = require('./publicProfile');
+const { rotuloDoFormato, fotosDoPerfil } = require('./publicProfile');
 const { userRoom } = require('../utils/rooms');
 
 const communityRoom = (id) => `community_${id}`;
@@ -655,8 +655,14 @@ async function listarMensagens({ db, groupId, userId, communityId = null, page =
     ? await db.CommunityMessageView.findAll({ where: { message_id: unicas, user_id: userId }, attributes: ['message_id'] })
     : [];
   const abertas = new Set(vistas.map((v) => v.message_id));
+  // "X membros" no cabeçalho do chat: só na 1ª página (as outras só trazem
+  // mensagens mais antigas).
+  const memberCount = pagina === 1 ? await contarMembrosDoGrupo(db, grupo) : undefined;
   return {
-    group: { id: grupo.id, community_id: grupo.community_id, name: grupo.name, is_announcement: grupo.is_announcement },
+    group: {
+      id: grupo.id, community_id: grupo.community_id, name: grupo.name, is_announcement: grupo.is_announcement,
+      ...(memberCount !== undefined ? { member_count: memberCount } : {}),
+    },
     can_send: !grupo.is_announcement || isAdmin,
     messages: rows.map((m) => serializarMensagem(m, { abertas })),
     pagination: { total: count, page: pagina, limit: tamanho, hasNext: count > pagina * tamanho },
@@ -1016,7 +1022,74 @@ async function listarMembros({ db, communityId, userId }) {
     include: [{ model: db.User, as: 'user', attributes: PERFIL_ATTRS }],
     order: [['role', 'ASC'], ['created_at', 'ASC']],
   });
-  return membros.filter((m) => m.user).map((m) => ({ ...perfilResumo(m.user), role: m.role, joined_at: m.created_at }));
+  // (o atributo do Sequelize é createdAt; `created_at` vinha sempre undefined)
+  return membros.filter((m) => m.user).map((m) => ({ ...perfilResumo(m.user), role: m.role, joined_at: m.createdAt }));
+}
+
+// Quem conta como membro de um subgrupo: está no grupo, ativo na comunidade e
+// com a conta não excluída. A mesma regra vale para a lista "Membros do grupo"
+// e para o "X membros" do cabeçalho do chat.
+async function contarMembrosDoGrupo(db, grupo) {
+  const [linha] = await db.sequelize.query(
+    `SELECT COUNT(*)::int AS total
+       FROM community_group_members gm
+       JOIN community_members cm
+         ON cm.user_id = gm.user_id AND cm.community_id = :communityId AND cm.status = 'active'
+       JOIN "Users" u ON u.id = gm.user_id AND u.deleted_at IS NULL
+      WHERE gm.group_id = :groupId`,
+    { replacements: { communityId: grupo.community_id, groupId: grupo.id }, type: db.sequelize.QueryTypes.SELECT }
+  );
+  return linha ? linha.total : 0;
+}
+
+// Membros de um subgrupo (toque no nome do grupo, no chat). Só quem participa
+// do grupo vê a lista. Cada membro sai com o resumo público (o mesmo da lista
+// da comunidade), as fotos para os Stories e o papel na comunidade.
+async function listarMembrosDoGrupo({ db, communityId, groupId, userId }) {
+  const { comunidade, grupo } = await exigirGrupo(db, groupId, userId, communityId);
+  const noGrupo = await db.CommunityGroupMember.findAll({
+    where: { group_id: grupo.id },
+    attributes: ['user_id', 'createdAt'],
+    order: [['created_at', 'ASC'], ['id', 'ASC']],
+  });
+  const ids = noGrupo.map((g) => g.user_id);
+  const [ativos, usuarios] = await Promise.all([
+    db.CommunityMember.findAll({
+      where: { community_id: comunidade.id, status: 'active', user_id: ids }, attributes: ['user_id', 'role'],
+    }),
+    db.User.findAll({ where: { id: ids }, attributes: [...PERFIL_ATTRS, 'photos'] }),
+  ]);
+  const papel = new Map(ativos.map((m) => [String(m.user_id), m.role]));
+  const perfil = new Map(usuarios.map((u) => [String(u.id), u]));
+
+  const membros = noGrupo
+    .filter((g) => papel.has(String(g.user_id)) && perfil.has(String(g.user_id)))
+    .map((g) => {
+      const u = perfil.get(String(g.user_id));
+      const resumo = perfilResumo(u);
+      const photos = fotosDoPerfil(u.foto_url, u.photos);
+      return {
+        ...resumo,
+        avatar: resumo.avatar || photos[0] || null,
+        photos,
+        role: papel.get(String(g.user_id)),
+        // Não há vínculo de casal entre contas: um perfil "Casal" é uma conta só.
+        partner: null,
+        joined_at: g.createdAt,
+      };
+    })
+    // Admins primeiro; dentro de cada papel, em ordem alfabética (como a
+    // lista de participantes do WhatsApp).
+    .sort((a, b) => {
+      if (a.role !== b.role) return a.role === 'admin' ? -1 : 1;
+      return a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' });
+    });
+
+  return {
+    community: { id: comunidade.id, name: comunidade.name },
+    group: { id: grupo.id, name: grupo.name, is_announcement: grupo.is_announcement, member_count: membros.length },
+    members: membros,
+  };
 }
 
 async function listarPedidos({ db, communityId, userId }) {
@@ -1026,7 +1099,7 @@ async function listarPedidos({ db, communityId, userId }) {
     include: [{ model: db.User, as: 'user', attributes: PERFIL_ATTRS }],
     order: [['created_at', 'ASC']],
   });
-  return pedidos.filter((p) => p.user).map((p) => ({ ...perfilResumo(p.user), requested_at: p.created_at }));
+  return pedidos.filter((p) => p.user).map((p) => ({ ...perfilResumo(p.user), requested_at: p.createdAt }));
 }
 
 async function matchesElegiveis({ db, communityId, userId }) {
@@ -1069,6 +1142,7 @@ module.exports = {
   listar,
   detalhes,
   listarMembros,
+  listarMembrosDoGrupo,
   listarPedidos,
   matchesElegiveis,
   confirmadosDosEventos,

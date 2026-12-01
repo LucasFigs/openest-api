@@ -83,6 +83,8 @@ exports.entrarNoGrupo = responder(async (req) => {
 
 exports.sairDoGrupo = responder((req, io) => svc.sairDoGrupo({ ...ctx(req), io, groupId: req.params.groupId }));
 
+exports.membrosDoGrupo = responder((req) => svc.listarMembrosDoGrupo({ ...ctx(req), groupId: req.params.groupId }));
+
 // ── Mensagens dos subgrupos ────────────────────────────────────────────────
 exports.mensagens = responder((req) => svc.listarMensagens({
   ...ctx(req), groupId: req.params.groupId, page: req.query.page, limit: req.query.limit,

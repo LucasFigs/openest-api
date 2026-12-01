@@ -229,6 +229,37 @@ async function bateria() {
   }
   void conviteId;
 
+  // Encontro MARCADO (convite aceito) e "Desistir" na tela Encontros: só o
+  // encontro sai — o Match e a conversa continuam, e o card do chat vira
+  // "Encontro cancelado" (antes, desistir desfazia o Match).
+  const dadosMarcado = { titulo: 'Café smoke', scheduled_at: new Date(Date.now() + 4 * 86400000).toISOString(), local: 'Centro' };
+  r = await req('POST', '/api/mensagens', { token: a.token, body: { conversation_id: conversationId, content: `[CONVITE_EVENTO]${JSON.stringify(dadosMarcado)}` } });
+  const conviteMarcadoId = r.json?.id ?? r.json?.message?.id ?? r.json?.data?.id;
+  r = await req('POST', '/api/events/agendar', { token: b.token, body: { ...dadosMarcado, conversation_id: conversationId, other_user_id: a.id } });
+  check(r.status === 201, 'aceitar convite: POST /events/agendar → 201', resumo(r));
+  r = await req('POST', `/api/mensagens/${conviteMarcadoId}/responder`, { token: b.token, body: { resposta: 'aceite' } });
+  check(r.status === 200, 'aceitar convite: responder "aceite" → 200', resumo(r));
+  r = await req('GET', '/api/events/meus-encontros', { token: a.token });
+  const cardMarcado = (r.json || []).find((e) => e.tipo === 'agendado' && e.otherUserId === b.id);
+  check(cardMarcado && cardMarcado.confirmation === 'confirmed', 'convite aceito vira encontro confirmado pelos dois', resumo(r));
+  if (cardMarcado) {
+    const avisoParaB = esperar(sb, 'encontro_cancelado');
+    r = await req('DELETE', `/api/events/cancelar/${cardMarcado.id}`, { token: a.token, body: { other_user_id: b.id } });
+    check(r.status === 200 && r.json?.status === 'cancelado', 'desistir do encontro marcado → 200', resumo(r));
+    const aviso = await avisoParaB;
+    check(aviso?.match_kept === true, 'socket encontro_cancelado chega ao outro lado (Match mantido)', JSON.stringify(aviso));
+    for (const [quem, u, outro] of [['A', a, b], ['B', b, a]]) {
+      r = await req('GET', '/api/events/meus-encontros', { token: u.token });
+      check(r.status === 200 && !(r.json || []).some((e) => e.otherUserId === outro.id), `o encontro some de Encontros (${quem})`, resumo(r));
+      r = await req('GET', '/api/conversas', { token: u.token });
+      check(r.status === 200 && JSON.stringify(r.json).includes(String(conversationId)), `o Match e a conversa continuam depois de desistir (${quem})`, resumo(r));
+    }
+    r = await req('GET', `/api/${conversationId}/mensagens`, { token: b.token });
+    check(JSON.stringify(r.json).includes('❌ Encontro Cancelado'), 'o card do chat vira "Encontro cancelado"', resumo(r));
+    r = await req('DELETE', `/api/events/cancelar/${cardMarcado.id}`, { token: b.token, body: { other_user_id: a.id } });
+    check(r.status === 404, 'desistir de novo (já cancelado) → 404', resumo(r));
+  }
+
   // ── 5. Comunidades ──────────────────────────────────────────────────────
   r = await req('POST', '/api/communities', { token: a.token, body: { name: `Smoke ${SUFIXO}`, category: 'Geral', privacy: 'approval', description: null, initialMemberIds: [b.id] } });
   const com = r.json;
@@ -251,6 +282,19 @@ async function bateria() {
   ack = await emitir(sb, 'send_community_message', { group_id: geralId, content: 'Oi Geral (smoke)' });
   check(ack?.ok === true, 'socket send_community_message no Geral', JSON.stringify(ack));
   check(Boolean(await chegou), 'socket new_community_message chega para os outros membros');
+
+  // Toque no nome do grupo → membros do grupo (admin primeiro).
+  r = await req('GET', `/api/communities/${com.id}/groups/${geralId}/members`, { token: b.token });
+  check(
+    r.status === 200 && r.json?.members?.length === 2 && r.json.members[0].id === a.id && r.json.members[0].role === 'admin'
+      && r.json.members.every((m) => Array.isArray(m.photos) && 'partner' in m),
+    'GET membros do grupo Geral: admin primeiro, com fotos e formato',
+    resumo(r)
+  );
+  r = await req('GET', `/api/communities/${com.id}/groups/${geralId}/messages`, { token: b.token });
+  check(r.status === 200 && r.json?.group?.member_count === 2, 'mensagens do grupo trazem "X membros" para o cabeçalho', resumo(r));
+  r = await req('GET', `/api/communities/${com.id}/groups/${geralId}/members`, { token: c.token });
+  check(r.status === 403, 'membros do grupo: quem não participa → 403', resumo(r));
 
   r = await req('GET', `/api/communities/${com.id}/eligible-matches`, { token: a.token });
   check(r.status === 200 && Array.isArray(r.json?.matches) && !r.json.matches.some((m) => m.id === b.id), 'eligible-matches não repete quem já é membro', resumo(r));
