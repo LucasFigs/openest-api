@@ -139,6 +139,12 @@ const meusEncontros = async (req, res) => {
 
     let inicioStr, fimStr;
 
+    // Mês/ano que não são números válidos: 400 (antes, "Invalid Date" no
+    // toISOString derrubava a rota com 500).
+    if ((mes || ano) && !(/^\d{1,2}$/.test(String(mes)) && Number(mes) >= 1 && Number(mes) <= 12 && /^\d{4}$/.test(String(ano)))) {
+      return res.status(400).json({ error: 'Informe mes (1 a 12) e ano (AAAA) válidos.' });
+    }
+
     // Filtro rigoroso por Mês e Ano
     if (mes && ano) {
       const inicio = new Date(parseInt(ano), parseInt(mes) - 1, 1);
@@ -206,11 +212,39 @@ const meusEncontros = async (req, res) => {
   } catch (error) { return res.status(500).json({ error: 'Erro interno ao buscar eventos.' }); }
 };
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const criarEncontro = async (req, res) => {
   try {
     const userId = req.user.id;
-    const { conversation_id, other_user_id, titulo, scheduled_at, local, nota } = req.body;
+    const { conversation_id, other_user_id, titulo, scheduled_at, local, nota } = req.body || {};
     if (!conversation_id || !other_user_id || !scheduled_at) return res.status(400).json({ error: 'Faltam dados obrigatórios.' });
+
+    // Double opt-in: só se marca encontro com quem é Match, NA conversa dos
+    // dois. Antes conversation_id/other_user_id vinham do corpo sem conferência:
+    // qualquer pessoa logada punha um "Encontro" na agenda de qualquer usuário.
+    if (!/^\d{1,10}$/.test(String(conversation_id)) || !UUID_RE.test(String(other_user_id))) {
+      return res.status(400).json({ error: 'Conversa ou pessoa inválida.' });
+    }
+    if (String(other_user_id) === String(userId)) {
+      return res.status(400).json({ error: 'Não dá para marcar um encontro consigo mesmo.' });
+    }
+    const quando = new Date(scheduled_at);
+    if (Number.isNaN(quando.getTime())) return res.status(400).json({ error: 'Data do encontro inválida.' });
+    const conversa = await Conversation.findByPk(Number(conversation_id), { attributes: ['id', 'match_id'] });
+    const matchDoPar = conversa
+      ? await Match.findOne({
+        where: {
+          id: conversa.match_id,
+          [Op.or]: [
+            { user1_id: userId, user2_id: other_user_id },
+            { user1_id: other_user_id, user2_id: userId },
+          ],
+        },
+        attributes: ['id'],
+      })
+      : null;
+    if (!matchDoPar) return res.status(403).json({ error: 'Você só pode marcar encontros com seus Matches, pela conversa de vocês.' });
 
     await db.sequelize.query(`
       CREATE TABLE IF NOT EXISTS scheduled_events (
@@ -238,7 +272,11 @@ const criarEncontro = async (req, res) => {
       `INSERT INTO scheduled_events (created_by, other_user_id, conversation_id, titulo, scheduled_at, local, nota)
        VALUES (:userId, :other_user_id, :conversation_id, :titulo, :scheduled_at, :local, :nota) RETURNING *`,
       {
-        replacements: { userId, other_user_id, conversation_id, titulo: titulo || 'Encontro pelo Openest', scheduled_at: new Date(scheduled_at), local: local || 'A combinar', nota: nota || '' },
+        replacements: {
+          userId, other_user_id, conversation_id: Number(conversation_id),
+          titulo: String(titulo || 'Encontro pelo Openest').slice(0, 255), scheduled_at: quando,
+          local: String(local || 'A combinar').slice(0, 255), nota: String(nota || '').slice(0, 2000),
+        },
         type: db.sequelize.QueryTypes.INSERT,
       }
     );
@@ -264,7 +302,6 @@ const criarEncontro = async (req, res) => {
 // Aceita o id em qualquer formato: 'sched-<n>', 'match-<uuid>', ou os ids
 // crus ('3' / '<uuid>') que o mobile enviava sem o prefixo — antes isso caía
 // fora dos dois `if` e a rota respondia 200 sem apagar nada (falha silenciosa).
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 async function resolverVinculo(rawId, userId, body = {}) {
   const id = String(rawId == null ? '' : rawId).trim();

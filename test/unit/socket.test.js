@@ -77,6 +77,28 @@ test('recusa conexão sem token ou com JWT inválido', async () => {
   assert.equal(badToken.socket.user, undefined);
 });
 
+test('recusa JWT válido de conta BANIDA ou EXCLUÍDA (antes conectava mesmo assim)', async () => {
+  const banida = createDeps();
+  banida.deps.db.User.findByPk = async () => ({ id: 'u1', is_banned: true });
+  const r1 = await connect('valid', banida);
+  assert.ok(r1.error instanceof Error);
+  assert.equal(r1.socket.user, undefined);
+
+  const excluida = createDeps();
+  excluida.deps.db.User.findByPk = async () => null; // soft delete: o findByPk não acha
+  const r2 = await connect('valid', excluida);
+  assert.ok(r2.error instanceof Error);
+});
+
+test('send_message recusa texto acima de 4000 caracteres', async () => {
+  const { socket, created } = await connect('valid');
+  let ack;
+  await socket.handlers.send_message({ conversation_id: 10, content: 'a'.repeat(4001) }, (r) => { ack = r; });
+  assert.equal(ack.ok, false);
+  assert.match(ack.error, /4000/);
+  assert.equal(created.length, 0);
+});
+
 test('com JWT válido identifica o usuário e entra na sala pessoal', async () => {
   const { error, socket } = await connect('valid');
   assert.equal(error, undefined);

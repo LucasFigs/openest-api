@@ -29,7 +29,9 @@ test.beforeEach(() => {
   userController.__setDestroyMedia(async (url) => { destruidas.push(url); });
 });
 
-const esperarSegundoPlano = () => new Promise((r) => setImmediate(r));
+// A remoção da nuvem roda em segundo plano DEPOIS de conferir no banco que a
+// foto não é usada por mais ninguém (services/mediaRefs.js): espera um pouco.
+const esperarSegundoPlano = () => new Promise((r) => setTimeout(r, 300));
 
 test('PUT só com { photos, foto_url } salva a galeria (antes: 400)', async () => {
   const u = await criarUsuario([FOTO(1), FOTO(2)]);

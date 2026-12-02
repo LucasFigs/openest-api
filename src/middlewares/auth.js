@@ -36,6 +36,17 @@ module.exports = (req, res, next) => {
                 return res.status(401).json({ error: 'Usuário não encontrado' });
             }
 
+            // Conta banida perde o acesso NA HORA. Antes o banimento só
+            // bloqueava o próximo login: o token antigo (válido por até 1 dia)
+            // seguia funcionando em todas as rotas. 401 faz o web/app saírem
+            // da sessão; o login seguinte mostra o aviso de banimento.
+            if (user.is_banned) {
+                return res.status(401).json({
+                    error: 'Sua conta foi banida por violação das nossas diretrizes.',
+                    code: 'account_banned',
+                });
+            }
+
             // 4. Anexa TODO o utilizador (incluindo o is_admin = true) no req
             req.user = user;
 

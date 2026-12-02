@@ -20,7 +20,7 @@
 const jwt = require('jsonwebtoken');
 const messageStatus = require('./services/messageStatus');
 const { userRoom, chatRoom } = require('./utils/rooms');
-const { serializeMessage } = require('./services/messageSerializer');
+const { serializeMessage, MAX_TEXT_MESSAGE } = require('./services/messageSerializer');
 const viewOnceService = require('./services/viewOnce');
 const { findReplyTarget } = require('./services/replies');
 const { registerCommunityHandlers } = require('./communitySocket');
@@ -83,6 +83,13 @@ function setupSocket(io, deps = {}) {
     try {
       const decoded = await verifyToken(token);
       if (!decoded || !decoded.id) return next(new Error('Erro de autenticação'));
+      // A assinatura sozinha não basta: conta EXCLUÍDA (soft delete) ou
+      // BANIDA com um token ainda válido continuava conectando e mandando
+      // mensagens nas comunidades. Mesma regra do middleware REST (auth.js).
+      if (db.User && typeof db.User.findByPk === 'function') {
+        const conta = await db.User.findByPk(decoded.id, { attributes: ['id', 'is_banned'] });
+        if (!conta || conta.is_banned) return next(new Error('Erro de autenticação'));
+      }
       socket.user = { id: decoded.id };
       return next();
     } catch (error) {
@@ -141,6 +148,9 @@ function setupSocket(io, deps = {}) {
       const content = data && typeof data.content === 'string' ? data.content.trim() : '';
       if (!conversationId || !content) {
         return reply({ ok: false, error: 'Mensagem inválida' });
+      }
+      if (content.length > MAX_TEXT_MESSAGE) {
+        return reply({ ok: false, error: `A mensagem pode ter até ${MAX_TEXT_MESSAGE} caracteres.` });
       }
 
       try {

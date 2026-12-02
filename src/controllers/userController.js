@@ -3,6 +3,7 @@ const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const db = require('../models');
 const { fotosDoPerfil } = require('../services/publicProfile');
+const { midiaEmUso } = require('../services/mediaRefs');
 
 // T021 — limite da galeria de fotos de perfil (grid de até N no mobile/web).
 const MAX_PROFILE_PHOTOS = 6;
@@ -18,6 +19,8 @@ let destroyMedia = (url) => require('../services/viewOnce').defaultDestroyMedia(
  * entradas que não sejam strings vazias/duplicadas e respeita o limite N.
  * Retorna null quando o valor nem é uma lista (para a API rejeitar com 400).
  */
+const urlDeImagemValida = (url) => typeof url === 'string' && url.length <= 1000 && /^https?:\/\/\S+$/i.test(url.trim());
+
 function normalizePhotos(list) {
   if (!Array.isArray(list)) return null;
 
@@ -26,7 +29,8 @@ function normalizePhotos(list) {
   for (const item of list) {
     if (typeof item !== 'string') continue;
     const url = item.trim();
-    if (!url || seen.has(url)) continue;
+    // Só endereço http(s) de imagem (antes valia qualquer texto, ex.: "javascript:...").
+    if (!url || !urlDeImagemValida(url) || seen.has(url)) continue;
     seen.add(url);
     normalized.push(url);
     if (normalized.length >= MAX_PROFILE_PHOTOS) break;
@@ -36,9 +40,17 @@ function normalizePhotos(list) {
 
 const register = async (req, res) => {
   try {
-    const { name, email, password } = req.body;
-    if (!name || !email || !password || password.length < 6) {
+    const body = req.body || {};
+    // Tipos conferidos: antes um e-mail/senha que não fosse texto (número,
+    // objeto) passava daqui e estourava 500 no bcrypt/Sequelize.
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const email = typeof body.email === 'string' ? body.email.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!name || !email || password.length < 6) {
       return res.status(400).json({ error: "Dados inválidos. Nome, e-mail e senha (mín. 6 caracteres) são obrigatórios." });
+    }
+    if (name.length > 100 || email.length > 254 || password.length > 128 || !/^[^\s@]+@[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: "Confira o nome, o e-mail e a senha informados." });
     }
     const userExists = await db.User.findOne({ where: { email } });
     if (userExists) return res.status(409).json({ error: "Este e-mail já está cadastrado." });
@@ -146,7 +158,7 @@ const MIN_PASSWORD_LENGTH = 6;
 const resetPassword = async (req, res) => {
   const { token, newPassword } = req.body || {};
   // Mesma regra do cadastro; antes a senha nova não era validada aqui.
-  if (!token || typeof newPassword !== 'string' || newPassword.length < MIN_PASSWORD_LENGTH) {
+  if (!token || typeof token !== 'string' || typeof newPassword !== 'string' || newPassword.length < MIN_PASSWORD_LENGTH) {
     return res.status(400).json({
       error: `Informe o token e uma senha com pelo menos ${MIN_PASSWORD_LENGTH} caracteres.`,
     });
@@ -338,7 +350,10 @@ const atualizarPerfil = async (req, res) => {
     } else if (foto_url !== undefined) {
       // Compatibilidade com clientes antigos (T020) que só enviam foto_url:
       // a galeria acompanha, mantendo o invariante foto_url === photos[0].
-      camposParaAtualizar.foto_url = foto_url;
+      if (foto_url && !urlDeImagemValida(foto_url)) {
+        return res.status(400).json({ error: "foto_url precisa ser o endereço (http/https) de uma imagem." });
+      }
+      camposParaAtualizar.foto_url = foto_url || null;
       const usuario = await db.User.findByPk(userId, { attributes: ['photos'] });
       const fotosAtuais = normalizePhotos(usuario && usuario.photos) || [];
       camposParaAtualizar.photos = foto_url
@@ -355,9 +370,15 @@ const atualizarPerfil = async (req, res) => {
 
     // Foto tirada da galeria: apaga do Cloudinary em segundo plano. Se falhar
     // (ou não achar o public_id), o perfil já foi atualizado do mesmo jeito.
+    // Só apaga se NINGUÉM mais usa a URL (outro perfil, chat, comunidade):
+    // antes dava para apagar a foto de outra pessoa pondo a URL dela na própria
+    // galeria e tirando em seguida (ver services/mediaRefs.js).
     fotosRemovidas.forEach((url) => {
       Promise.resolve()
-        .then(() => destroyMedia(url))
+        .then(async () => {
+          if (await midiaEmUso(db, url, userId)) return { skipped: true };
+          return destroyMedia(url);
+        })
         .catch((err) => console.warn('[fotos] Não apagou do Cloudinary:', url, err && err.message));
     });
 
@@ -472,7 +493,9 @@ const buscarPerfis = async (req, res) => {
 
     let whereClause = {
       id: { [Op.notIn]: idsParaExcluir },
-      modo_discreto: false
+      modo_discreto: false,
+      // Conta banida não aparece mais para ninguém (antes seguia no Descobrir).
+      is_banned: { [Op.not]: true },
     };
 
     if (idade_min || idade_max) {
@@ -496,7 +519,8 @@ const buscarPerfis = async (req, res) => {
       };
     }
 
-    if (req.query.interesses) {
+    // (A coluna "interesses" não existe no model: o filtro virava 500.)
+    if (req.query.interesses && db.User.rawAttributes.interesses) {
       const tags = Array.isArray(req.query.interesses) ? req.query.interesses : [req.query.interesses];
       whereClause.interesses = { [Op.overlap]: tags };
     }
@@ -614,7 +638,11 @@ const exportUserData = async (req, res) => {
     const Interaction = db.Interaction || db.interaction || null;
 
     const matches      = Match       ? await Match.findAll({ where: { [Op.or]: [{ user1_id: userId }, { user2_id: userId }] } }).catch(() => []) : [];
-    const messages     = Message     ? await Message.findAll({ where: { [Op.or]: [{ sender_id: userId }, { receiver_id: userId }] } }).catch(() => []) : [];
+    // As mensagens que a pessoa ENVIOU. (Antes filtrava por receiver_id, que
+    // não existe: a consulta falhava e a exportação saía sempre sem mensagens.
+    // As recebidas ficam de fora: incluir o conteúdo bruto delas vazaria a URL
+    // de fotos de visualização única ainda não abertas.)
+    const messages     = Message     ? await Message.findAll({ where: { sender_id: userId }, order: [['id', 'ASC']] }).catch(() => []) : [];
     const interactions = Interaction ? await Interaction.findAll({ where: { [Op.or]: [{ from_user_id: userId }, { to_user_id: userId }] } }).catch(() => []) : [];
 
     const exportData = { perfil: user, matches, mensagens: messages, interacoes: interactions, exportado_em: new Date() };

@@ -10,6 +10,16 @@ const MAX_DESCRIPTION = 1000;
 // e não um erro do Postgres (500).
 const reportPorId = (id) => (/^\d+$/.test(String(id)) ? Report.findByPk(id) : Promise.resolve(null));
 
+// 500 sem detalhe interno (antes ia o texto cru do banco para o cliente).
+const erroInterno = (res, error, mensagem) => {
+  console.error(`❌ ${mensagem}`, error);
+  return res.status(500).json({ error: mensagem });
+};
+const inteiro = (valor, padrao, min, max) => {
+  const n = Number.parseInt(valor, 10);
+  return Number.isFinite(n) ? Math.min(Math.max(n, min), max) : padrao;
+};
+
 exports.createReport = async (req, res) => {
   try {
     const body = req.body || {};
@@ -66,21 +76,30 @@ exports.createReport = async (req, res) => {
     });
 
   } catch (error) {
-    return res.status(500).json({ error: error.message });
+    return erroInterno(res, error, 'Erro ao enviar a denúncia.');
   }
 };
 
 exports.listReports = async (req, res) => {
   try {
-    const { status, reported_id, date, page = 1, limit = 10 } = req.query;
+    const { status, reported_id, date } = req.query;
+    // Paginação e filtros saneados: limit=abc, reported_id=xyz ou date=ontem
+    // viravam 500 no PostgreSQL.
+    const page = inteiro(req.query.page, 1, 1, 10000);
+    const limit = inteiro(req.query.limit, 10, 1, 100);
     const offset = (page - 1) * limit;
 
     // Construção dinâmica dos filtros
     const whereClause = {};
-    if (status) whereClause.status = status;
-    if (reported_id) whereClause.reported_id = reported_id;
+    if (typeof status === 'string' && status) whereClause.status = status;
+    if (reported_id) {
+      if (!UUID_RE.test(String(reported_id))) return res.status(400).json({ error: "reported_id inválido." });
+      whereClause.reported_id = reported_id;
+    }
     if (date) {
-      whereClause.created_at = { [Op.gte]: new Date(date) };
+      const desde = new Date(date);
+      if (Number.isNaN(desde.getTime())) return res.status(400).json({ error: "Data inválida." });
+      whereClause.created_at = { [Op.gte]: desde };
     }
 
     const { count, rows } = await Report.findAndCountAll({
@@ -90,19 +109,19 @@ exports.listReports = async (req, res) => {
         as: 'ReportedUser', // O alias que definimos no model Report
         attributes: ['id', 'name', 'foto_url', 'email']
       }],
-      limit: parseInt(limit),
-      offset: parseInt(offset),
+      limit,
+      offset,
       order: [['created_at', 'DESC']]
     });
 
     return res.status(200).json({
       totalItems: count,
       totalPages: Math.ceil(count / limit),
-      currentPage: parseInt(page),
+      currentPage: page,
       reports: rows
     });
   } catch (error) {
-    return res.status(500).json({ error: error.message });
+    return erroInterno(res, error, 'Erro ao listar as denúncias.');
   }
 };
 
@@ -124,9 +143,19 @@ exports.banUser = async (req, res) => {
       reviewed_at: new Date()
     });
 
+    // Derruba NA HORA as conexões em tempo real da pessoa banida (o socket
+    // dela continuava aberto, recebendo e mandando mensagens). O REST já
+    // recusa o token dela (middlewares/auth.js) e uma nova conexão também.
+    try {
+      const io = req.app && typeof req.app.get === 'function' ? req.app.get('socketio') : null;
+      if (io && typeof io.in === 'function') io.in(`user:${report.reported_id}`).disconnectSockets(true);
+    } catch (socketError) {
+      console.error('Erro ao desconectar o usuário banido:', socketError.message);
+    }
+
     return res.json({ message: "Usuário banido e denúncia encerrada." });
   } catch (error) {
-    return res.status(500).json({ error: error.message });
+    return erroInterno(res, error, 'Erro ao banir o usuário.');
   }
 };
 
@@ -146,7 +175,7 @@ exports.dismissReport = async (req, res) => {
 
     return res.json({ message: "Denúncia ignorada." });
   } catch (error) {
-    return res.status(500).json({ error: error.message });
+    return erroInterno(res, error, 'Erro ao ignorar a denúncia.');
   }
 };
 
@@ -170,6 +199,6 @@ exports.sendWarning = async (req, res) => {
 
     return res.json({ message: "Aviso enviado e denúncia marcada como revisada." });
   } catch (error) {
-    return res.status(500).json({ error: error.message });
+    return erroInterno(res, error, 'Erro ao enviar o aviso.');
   }
 };

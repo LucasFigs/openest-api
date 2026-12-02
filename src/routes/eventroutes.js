@@ -1,6 +1,8 @@
 const express = require('express');
 const router  = express.Router();
-const eventController = require('../controllers/eventController');
+// O arquivo é "eventcontroller.js" (minúsculo): com "eventController" a API
+// só subia no Windows — num servidor Linux o require falhava e nada abria.
+const eventController = require('../controllers/eventcontroller');
 const authMiddleware  = require('../middlewares/auth');
 
 // GET  /api/events/meus-encontros?mes=6&ano=2026
