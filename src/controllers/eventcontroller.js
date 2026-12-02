@@ -2,9 +2,12 @@ const db = require('../models');
 const { Match, User, Conversation } = db;
 const { Op } = require('sequelize');
 const { resolverOutroParticipante, mesclarEncontros } = require('../utils/eventos');
-const { userRoom } = require('../utils/rooms');
-const { confirmadosDosEventos, perfilResumo } = require('../services/communities');
-const { INVITE_TAG, INVITE_REJECTED_TEXT, INVITE_CANCELED_TEXT, parseMeeting, serializeMessage } = require('../services/messageSerializer');
+const { userRoom, chatRoom } = require('../utils/rooms');
+const { confirmadosDosEventos, perfilResumo, communityRoom } = require('../services/communities');
+const {
+  INVITE_TAG, MEETING_TAG, INVITE_ACCEPTED_TEXT, INVITE_REJECTED_TEXT, INVITE_CANCELED_TEXT, MEETING_CANCELED_TEXT,
+  parseMeeting, serializeMessage,
+} = require('../services/messageSerializer');
 
 // Eventos de comunidade em que o usuário confirmou presença (e ainda participa).
 async function eventosDeComunidadeConfirmados(userId, periodo) {
@@ -290,18 +293,19 @@ const criarEncontro = async (req, res) => {
   } catch (error) { return res.status(500).json({ error: 'Erro interno ao criar evento.' }); }
 };
 
-// "Desistir" de um encontro.
+// "Desistir" de um encontro (tela Encontros). Cada card encerra SÓ o que é
+// dele — nunca o Match, a conversa 1:1 nem as curtidas do par:
+//   • 'comm-<id>'    evento de comunidade → só a MINHA presença (a
+//                    participação na comunidade continua);
+//   • 'convite-<id>' convite pendente     → quem convidou cancela, quem
+//                    recebeu recusa;
+//   • 'sched-<id>'   encontro marcado     → sai da agenda dos dois e o card
+//                    do chat vira "Encontro cancelado".
+// Antes, desistir de um encontro marcado também apagava o Match: a conversa
+// sumia da aba Conversas e o par perdia o vínculo por causa de um encontro.
 //
-// A tela de Encontros mostra DOIS tipos de card para a mesma pessoa:
-//   • "Agendado"   → linha em scheduled_events
-//   • "A combinar" → só o Match, sem evento marcado
-// Desistir precisa encerrar o VÍNCULO inteiro (evento + match). Se apagasse
-// só o evento, o card voltava no refresh como "A combinar"; e se o card era
-// "A combinar", não havia evento nenhum para apagar.
-//
-// Aceita o id em qualquer formato: 'sched-<n>', 'match-<uuid>', ou os ids
-// crus ('3' / '<uuid>') que o mobile enviava sem o prefixo — antes isso caía
-// fora dos dois `if` e a rota respondia 200 sem apagar nada (falha silenciosa).
+// Aceita o id em qualquer formato: 'sched-<n>', 'match-<uuid>' (legado), ou
+// os ids crus ('3' / '<uuid>') que o mobile antigo enviava sem o prefixo.
 
 async function resolverVinculo(rawId, userId, body = {}) {
   const id = String(rawId == null ? '' : rawId).trim();
@@ -309,9 +313,10 @@ async function resolverVinculo(rawId, userId, body = {}) {
   const pedeMatch = id.startsWith('match-');
   const pedeSched = id.startsWith('sched-') || (!pedeMatch && /^\d+$/.test(semPrefixo));
 
-  // 1) Encontro agendado → descobre o par pelo próprio evento.
+  // 1) Encontro agendado → descobre o par pelo próprio evento. Só ids que
+  // cabem num INTEGER do PostgreSQL (um número enorme virava 500).
   if (pedeSched && semPrefixo) {
-    const eventId = parseInt(semPrefixo, 10);
+    const eventId = /^\d{1,9}$/.test(semPrefixo) ? Number(semPrefixo) : NaN;
     if (Number.isInteger(eventId)) {
       const rows = await db.sequelize.query(
         `SELECT created_by, other_user_id FROM scheduled_events
@@ -348,24 +353,135 @@ async function resolverVinculo(rawId, userId, body = {}) {
   return null;
 }
 
+// Conversa 1:1 do par (a do Match deles), para atualizar o card do chat.
+// Vem sempre do Match — nunca do conversation_id guardado no encontro, que
+// em linhas antigas não era conferido.
+async function conversaDoPar(userId, otherUserId) {
+  const match = await Match.findOne({
+    where: {
+      [Op.or]: [
+        { user1_id: userId, user2_id: otherUserId },
+        { user1_id: otherUserId, user2_id: userId },
+      ],
+    },
+    attributes: ['id'],
+  });
+  if (!match) return null;
+  const conversa = await Conversation.findOne({ where: { match_id: match.id }, attributes: ['id'] });
+  return conversa ? conversa.id : null;
+}
+
+// Card "Encontro marcado" do chat que corresponde ao encontro desmarcado: o
+// de mesma data (aceitar um convite grava o card e o encontro com o mesmo
+// scheduled_at). Sem nenhum de mesma data, só um card antigo SEM data (o
+// "✅ Convite Aceite!" de antes) pode ser o dele — um card com OUTRA data é
+// de outro encontro e fica como está.
+async function cardDoEncontro(conversationId, horarios) {
+  if (!db.Message || conversationId == null) return null;
+  const cards = await db.Message.findAll({
+    where: {
+      conversation_id: conversationId,
+      [Op.or]: [{ content: { [Op.startsWith]: MEETING_TAG } }, { content: INVITE_ACCEPTED_TEXT }],
+    },
+    order: [['created_at', 'DESC'], ['id', 'DESC']],
+  });
+  const alvos = new Set(horarios.map((h) => new Date(h).getTime()).filter((t) => !Number.isNaN(t)));
+  const quando = (msg) => {
+    const dados = parseMeeting(msg.content, MEETING_TAG);
+    const t = dados?.scheduled_at ? new Date(dados.scheduled_at).getTime() : NaN;
+    return Number.isNaN(t) ? null : t;
+  };
+  return cards.find((m) => alvos.has(quando(m))) || cards.find((m) => quando(m) === null) || null;
+}
+
+// Encontro marcado: tira da agenda dos dois e marca o card do chat como
+// "Encontro cancelado". O Match, a conversa e as curtidas ficam intactos.
+async function desmarcarEncontro(req, res, userId, otherUserId) {
+  const doPar = await db.sequelize.query(
+    `SELECT id, scheduled_at FROM scheduled_events
+      WHERE (created_by = :userId AND other_user_id = :otherUserId)
+         OR (created_by = :otherUserId AND other_user_id = :userId)`,
+    { replacements: { userId, otherUserId }, type: db.sequelize.QueryTypes.SELECT }
+  ).catch(() => []);
+  // Nada marcado entre os dois (ex.: o outro lado já desmarcou): 404, sem
+  // mexer em mais nada.
+  if (!doPar.length) return res.status(404).json({ error: 'Este encontro já foi cancelado ou não existe mais.' });
+
+  // TODOS os encontros do par (o par tem no máximo um ativo; apagar todos
+  // garante que nenhum card volte no refresh).
+  await db.sequelize.query(
+    'DELETE FROM scheduled_events WHERE id IN (:ids)',
+    { replacements: { ids: doPar.map((e) => e.id) }, type: db.sequelize.QueryTypes.DELETE }
+  );
+
+  const conversationId = await conversaDoPar(userId, otherUserId);
+  const card = await cardDoEncontro(conversationId, doPar.map((e) => e.scheduled_at));
+  if (card) await card.update({ content: MEETING_CANCELED_TEXT });
+
+  try {
+    const io = req.app.get('socketio');
+    if (io) {
+      if (card) {
+        const publica = serializeMessage(card);
+        io.to(chatRoom(conversationId)).emit('invite_updated', {
+          messageId: card.id, eventId: card.id, status: 'cancelado', content: publica.content, meeting: null,
+        });
+      }
+      // Os dois lados (todas as telas abertas) tiram o card de Encontros.
+      const aviso = { by: userId, tipo: 'agendado', conversation_id: conversationId, message_id: card ? card.id : null, match_kept: true };
+      io.to(userRoom(userId)).emit('encontro_cancelado', { ...aviso, other_user_id: otherUserId });
+      io.to(userRoom(otherUserId)).emit('encontro_cancelado', { ...aviso, other_user_id: userId });
+    }
+  } catch (socketError) {
+    console.error('Erro ao emitir encontro_cancelado:', socketError.message);
+  }
+
+  return res.status(200).json({
+    success: true,
+    tipo: 'agendado',
+    status: 'cancelado',
+    message: 'Encontro cancelado. O match e a conversa continuam.',
+    other_user_id: otherUserId,
+    conversation_id: conversationId,
+    message_id: card ? card.id : null,
+    removidos: doPar.length,
+  });
+}
+
 const cancelarEvento = async (req, res) => {
   try {
     const userId = req.user.id;
 
     // Evento de comunidade ('comm-<id>'): "Desistir" só cancela a MINHA
-    // presença — o evento continua para os outros participantes.
-    const comunidade = /^comm-(\d+)$/.exec(String(req.params.id || ''));
+    // presença — o evento continua para os outros participantes, e a
+    // participação na comunidade e os Matches não mudam.
+    const comunidade = /^comm-(\d{1,9})$/.exec(String(req.params.id || ''));
     if (comunidade) {
+      const eventId = Number(comunidade[1]);
       const removidas = db.CommunityEventParticipant
-        ? await db.CommunityEventParticipant.destroy({ where: { event_id: Number(comunidade[1]), user_id: userId } })
+        ? await db.CommunityEventParticipant.destroy({ where: { event_id: eventId, user_id: userId } })
         : 0;
       if (!removidas) return res.status(404).json({ error: 'Encontro não encontrado.' });
+      // Quem está com a comunidade aberta vê a contagem de "Quem vai" mudar
+      // (o mesmo aviso do RSVP pela tela da comunidade).
+      try {
+        const io = req.app.get('socketio');
+        const evento = io && db.CommunityEvent ? await db.CommunityEvent.findByPk(eventId, { attributes: ['id', 'community_id'] }) : null;
+        if (evento) {
+          const goingCount = await db.CommunityEventParticipant.count({ where: { event_id: evento.id } });
+          io.to(communityRoom(evento.community_id)).emit('community_event_updated', {
+            community_id: evento.community_id, event_id: evento.id, going_count: goingCount,
+          });
+        }
+      } catch (socketError) {
+        console.error('Erro ao avisar a presença cancelada:', socketError.message);
+      }
       return res.status(200).json({ success: true, message: 'Presença cancelada.', tipo: 'comunidade' });
     }
 
     // Convite pendente ('convite-<mensagem>'): "Desistir" só encerra o CONVITE.
     // Quem convidou cancela; quem recebeu recusa. O Match continua.
-    const convite = /^convite-(\d+)$/.exec(String(req.params.id || ''));
+    const convite = /^convite-(\d{1,9})$/.exec(String(req.params.id || ''));
     if (convite) {
       const msg = db.Message ? await db.Message.findByPk(Number(convite[1])) : null;
       const conversa = msg ? await Conversation.findByPk(msg.conversation_id, { attributes: ['id', 'match_id'] }) : null;
@@ -380,11 +496,13 @@ const cancelarEvento = async (req, res) => {
         const io = req.app.get('socketio');
         if (io) {
           const publica = serializeMessage(msg);
-          io.to(`chat_${msg.conversation_id}`).emit('invite_updated', {
+          io.to(chatRoom(msg.conversation_id)).emit('invite_updated', {
             messageId: msg.id, eventId: msg.id, status: fuiEu ? 'cancelado' : 'recusado', content: publica.content, meeting: null,
           });
           const outroId = String(match.user1_id) === String(userId) ? match.user2_id : match.user1_id;
-          io.to(userRoom(outroId)).emit('encontro_cancelado', { by: userId, other_user_id: userId });
+          const aviso = { by: userId, tipo: 'convite', conversation_id: msg.conversation_id, message_id: msg.id, match_kept: true };
+          io.to(userRoom(userId)).emit('encontro_cancelado', { ...aviso, other_user_id: outroId });
+          io.to(userRoom(outroId)).emit('encontro_cancelado', { ...aviso, other_user_id: userId });
         }
       } catch (socketError) {
         console.error('Erro ao avisar o convite cancelado:', socketError.message);
@@ -392,48 +510,13 @@ const cancelarEvento = async (req, res) => {
       return res.status(200).json({ success: true, tipo: 'convite', status: fuiEu ? 'cancelado' : 'recusado' });
     }
 
+    // Encontro marcado ('sched-<n>', ou 'match-<uuid>' legado): descobre o
+    // par — só quem participa do encontro chega até aqui — e desmarca.
     const vinculo = await resolverVinculo(req.params.id, userId, req.body || {});
-    if (!vinculo || !vinculo.otherUserId) {
+    if (!vinculo || !vinculo.otherUserId || String(vinculo.otherUserId) === String(userId)) {
       return res.status(404).json({ error: 'Encontro não encontrado.' });
     }
-    const { otherUserId } = vinculo;
-
-    // 1) Remove TODOS os agendamentos entre os dois (qualquer direção).
-    await db.sequelize.query(
-      `DELETE FROM scheduled_events
-        WHERE (created_by = :userId AND other_user_id = :otherUserId)
-           OR (created_by = :otherUserId AND other_user_id = :userId)`,
-      { replacements: { userId, otherUserId }, type: db.sequelize.QueryTypes.DELETE }
-    );
-
-    // 2) Desfaz o match — sem isso o card volta como "A combinar" no refresh.
-    const matchesRemovidos = await Match.destroy({
-      where: {
-        [Op.or]: [
-          { user1_id: userId, user2_id: otherUserId },
-          { user1_id: otherUserId, user2_id: userId },
-        ],
-      },
-    });
-
-    // 3) Avisa os dois lados em tempo real (se o outro estiver com a tela aberta).
-    try {
-      const io = req.app.get('socketio');
-      if (io) {
-        const payload = { by: userId, other_user_id: otherUserId };
-        io.to(userRoom(userId)).emit('encontro_cancelado', payload);
-        io.to(userRoom(otherUserId)).emit('encontro_cancelado', { by: userId, other_user_id: userId });
-      }
-    } catch (socketError) {
-      console.error('Erro ao emitir encontro_cancelado:', socketError.message);
-    }
-
-    return res.status(200).json({
-      success: true,
-      message: 'Encontro removido permanentemente!',
-      other_user_id: otherUserId,
-      matchesRemovidos,
-    });
+    return await desmarcarEncontro(req, res, userId, vinculo.otherUserId);
   } catch (error) {
     console.error('Erro ao cancelar:', error);
     return res.status(500).json({ error: 'Erro ao cancelar evento.' });

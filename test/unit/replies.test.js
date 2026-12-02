@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 
 const {
   serializeMessage, replySummary, buildMeetingContent, classifyMessage, previewText,
-  MEETING_TAG, INVITE_ACCEPTED_TEXT, INVITE_REJECTED_TEXT,
+  MEETING_TAG, INVITE_ACCEPTED_TEXT, INVITE_REJECTED_TEXT, INVITE_CANCELED_TEXT, MEETING_CANCELED_TEXT,
 } = require('../../src/services/messageSerializer');
 const { findReplyTarget } = require('../../src/services/replies');
 const { setupSocket } = require('../../src/socket');
@@ -149,4 +149,17 @@ test('aceites antigos ("✅ Convite Aceite!") também viram card, sem detalhes',
   const recusado = serializeMessage({ id: 4, content: INVITE_REJECTED_TEXT });
   assert.equal(recusado.meeting, undefined);
   assert.equal(previewText(recusado), 'Convite recusado');
+});
+
+test('encontro desmarcado e convite cancelado: viram aviso, nunca o card "Encontro marcado"', () => {
+  const desmarcado = serializeMessage({ id: 5, content: MEETING_CANCELED_TEXT });
+  assert.equal(desmarcado.meeting, undefined, 'sem meeting: o cliente não desenha o card de encontro marcado');
+  assert.equal(classifyMessage(desmarcado), 'invite_answer');
+  assert.equal(previewText(desmarcado), 'Encontro cancelado');
+  assert.equal(replySummary({ id: 5, sender_id: 'u1', content: MEETING_CANCELED_TEXT }).content, 'Encontro cancelado');
+
+  const cancelado = serializeMessage({ id: 6, content: INVITE_CANCELED_TEXT });
+  assert.equal(cancelado.meeting, undefined);
+  assert.equal(classifyMessage(cancelado), 'invite_answer');
+  assert.equal(previewText(cancelado), 'Convite cancelado');
 });

@@ -104,8 +104,21 @@ router.post('/:id/requests/:userId/reject', c.recusar);
 router.get('/:id/eligible-matches', c.matchesElegiveis);
 router.post('/:id/members/from-matches', c.adicionarMatches);
 
+/**
+ * @swagger
+ * /api/communities/{id}/groups/{groupId}/members:
+ *   get:
+ *     summary: Membros de um subgrupo (toque no nome do grupo, no chat)
+ *     description: Só quem participa do grupo vê. Admins primeiro, depois em ordem alfabética. Cada membro traz id, name, avatar, photos, relationship_status, relationship_label, gender, role (admin | member), partner (sempre null — um perfil "Casal" é uma conta só) e joined_at.
+ *     tags: [Comunidades]
+ *     responses:
+ *       200: { description: "{ community: { id, name }, group: { id, name, is_announcement, member_count }, members: [...] }" }
+ *       403: { description: Não participa do grupo ou da comunidade }
+ *       404: { description: Comunidade ou grupo não encontrado }
+ */
 router.get('/:id/groups', c.grupos);
 router.post('/:id/groups', c.criarGrupo);
+router.get('/:id/groups/:groupId/members', c.membrosDoGrupo);
 router.post('/:id/groups/:groupId/join', c.entrarNoGrupo);
 router.post('/:id/groups/:groupId/leave', c.sairDoGrupo);
 router.get('/:id/groups/:groupId/messages', c.mensagens);

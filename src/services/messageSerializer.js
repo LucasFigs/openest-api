@@ -14,6 +14,9 @@ const INVITE_ACCEPTED_TEXT = '✅ Convite Aceite!';
 const INVITE_REJECTED_TEXT = '❌ Convite Recusado';
 // Quem convidou desistiu (pela tela Encontros) antes da resposta.
 const INVITE_CANCELED_TEXT = '❌ Convite Cancelado';
+// Encontro JÁ marcado (convite aceito) que um dos dois desmarcou pela tela
+// Encontros. Só o encontro sai: o Match e a conversa continuam.
+const MEETING_CANCELED_TEXT = '❌ Encontro Cancelado';
 const REPLY_PREVIEW_MAX = 200;
 // Teto de uma mensagem de texto do chat 1:1 (REST e socket). Antes não havia:
 // o socket aceitava até 1 MB por mensagem. Convites/localização são bem menores.
@@ -42,7 +45,7 @@ function classifyMessage(message) {
   if (m.is_view_once) return 'view_once';
   if (content.startsWith(INVITE_TAG)) return 'invite';
   if (content.startsWith(MEETING_TAG)) return 'invite_answer';
-  if (content === INVITE_ACCEPTED_TEXT || content === INVITE_REJECTED_TEXT || content === INVITE_CANCELED_TEXT) return 'invite_answer';
+  if ([INVITE_ACCEPTED_TEXT, INVITE_REJECTED_TEXT, INVITE_CANCELED_TEXT, MEETING_CANCELED_TEXT].includes(content)) return 'invite_answer';
   if (isImageContent(content)) return 'image';
   if (MAPS_URL.test(content)) return 'location';
   return 'text';
@@ -58,6 +61,7 @@ function previewText(message) {
     case 'invite': return 'Convite de encontro';
     case 'invite_answer':
       if (m.content === INVITE_CANCELED_TEXT) return 'Convite cancelado';
+      if (m.content === MEETING_CANCELED_TEXT) return 'Encontro cancelado';
       return m.content === INVITE_REJECTED_TEXT ? 'Convite recusado' : 'Encontro marcado';
     case 'image': return m.caption ? String(m.caption) : 'Foto';
     case 'location': return 'Localização';
@@ -139,6 +143,7 @@ module.exports = {
   INVITE_ACCEPTED_TEXT,
   INVITE_REJECTED_TEXT,
   INVITE_CANCELED_TEXT,
+  MEETING_CANCELED_TEXT,
   VIEW_ONCE_OPENED_MARK,
   MAX_TEXT_MESSAGE,
   parseMeeting,
