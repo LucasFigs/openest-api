@@ -33,4 +33,8 @@ router.delete('/push-token',   authMiddleware, pushTokenController.unregister);
 // upload.single('image') processa o arquivo e popula req.file com os dados do Cloudinary
 router.post('/upload-photo',   authMiddleware, upload.single('image'), userController.uploadPhoto);
 
+// Perfil completo de outra pessoa + relação comigo (membro de comunidade,
+// autor de mensagem, quem curtiu). Fica por último: não pode engolir /perfil etc.
+router.get('/:id', authMiddleware, userController.perfilDeUsuario);
+
 module.exports = router;

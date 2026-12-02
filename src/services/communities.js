@@ -720,8 +720,9 @@ async function abrirVisualizacaoUnica({ db, messageId, userId, communityId = nul
 }
 
 // ── Eventos ────────────────────────────────────────────────────────────────
-function serializarEvento(evento, { goingCount = 0, euVou = false } = {}) {
+function serializarEvento(evento, { goingCount = 0, euVou = false, confirmados = [] } = {}) {
   const e = plain(evento);
+  const confirmedCount = Math.max(goingCount, confirmados.length);
   return {
     id: e.id,
     community_id: e.community_id,
@@ -730,24 +731,43 @@ function serializarEvento(evento, { goingCount = 0, euVou = false } = {}) {
     location: e.location || null,
     event_date: e.event_date,
     created_by: e.created_by || null,
-    going_count: goingCount,
+    going_count: confirmedCount,
     going: euVou,
+    // Quem confirmou presença ("Vou"), na ordem em que confirmou.
+    confirmedCount,
+    confirmedUsers: confirmados,
   };
+}
+
+// Confirmados de cada evento: { [eventId]: [{ id, name, avatar, relationship_status, ... }] }.
+async function confirmadosDosEventos(db, ids) {
+  const porEvento = new Map(ids.map((id) => [id, []]));
+  if (!ids.length) return porEvento;
+  const presencas = await db.CommunityEventParticipant.findAll({
+    where: { event_id: ids }, attributes: ['event_id', 'user_id'], order: [['created_at', 'ASC']],
+  });
+  const usuarios = presencas.length
+    ? await db.User.findAll({ where: { id: [...new Set(presencas.map((p) => p.user_id))] }, attributes: PERFIL_ATTRS })
+    : [];
+  const porId = new Map(usuarios.map((u) => [String(u.id), perfilResumo(u)]));
+  for (const p of presencas) {
+    const perfil = porId.get(String(p.user_id));
+    if (perfil) porEvento.get(p.event_id)?.push(perfil);
+  }
+  return porEvento;
 }
 
 async function eventosComPresenca(db, eventos, userId) {
   if (!eventos.length) return [];
-  const ids = eventos.map((e) => e.id);
-  const [contagens, minhas] = await Promise.all([
-    db.sequelize.query(
-      'SELECT event_id, COUNT(*)::int AS total FROM community_event_participants WHERE event_id IN (:ids) GROUP BY event_id',
-      { replacements: { ids }, type: db.sequelize.QueryTypes.SELECT }
-    ),
-    db.CommunityEventParticipant.findAll({ where: { event_id: ids, user_id: userId }, attributes: ['event_id'] }),
-  ]);
-  const total = new Map(contagens.map((c) => [c.event_id, c.total]));
-  const vou = new Set(minhas.map((m) => m.event_id));
-  return eventos.map((e) => serializarEvento(e, { goingCount: total.get(e.id) || 0, euVou: vou.has(e.id) }));
+  const confirmados = await confirmadosDosEventos(db, eventos.map((e) => e.id));
+  return eventos.map((e) => {
+    const lista = confirmados.get(e.id) || [];
+    return serializarEvento(e, {
+      goingCount: lista.length,
+      euVou: lista.some((u) => String(u.id) === String(userId)),
+      confirmados: lista,
+    });
+  });
 }
 
 async function listarEventos({ db, communityId, userId, agora = new Date() }) {
@@ -792,7 +812,8 @@ async function criarEvento({ db, io, communityId, actorId, data = {}, agora = ne
     if (aviso) await avisarNovaMensagem({ db, io, mensagem: aviso, communityId: comunidade.id });
     io.to(communityRoom(comunidade.id)).emit('community_event_updated', { community_id: comunidade.id, event_id: evento.id });
   }
-  return serializarEvento(evento, { goingCount: 1, euVou: true });
+  const [criado] = await eventosComPresenca(db, [evento], actorId);
+  return criado;
 }
 
 async function carregarEvento(db, communityId, eventId) {
@@ -814,9 +835,9 @@ async function confirmarPresenca({ db, io, communityId, eventId, userId, going =
   } else {
     await db.CommunityEventParticipant.destroy({ where: { event_id: evento.id, user_id: userId } });
   }
-  const goingCount = await db.CommunityEventParticipant.count({ where: { event_id: evento.id } });
-  if (io) io.to(communityRoom(comunidade.id)).emit('community_event_updated', { community_id: comunidade.id, event_id: evento.id, going_count: goingCount });
-  return serializarEvento(evento, { goingCount, euVou: vai });
+  const [atualizado] = await eventosComPresenca(db, [evento], userId);
+  if (io) io.to(communityRoom(comunidade.id)).emit('community_event_updated', { community_id: comunidade.id, event_id: evento.id, going_count: atualizado.confirmedCount });
+  return atualizado;
 }
 
 async function apagarEvento({ db, io, communityId, eventId, userId }) {
@@ -1036,5 +1057,7 @@ module.exports = {
   listarMembros,
   listarPedidos,
   matchesElegiveis,
+  confirmadosDosEventos,
+  perfilResumo,
   exigirMembro,
 };

@@ -7,6 +7,7 @@ module.exports = (sequelize, DataTypes) => {
       // Associações: Uma interação pertence a um usuário que curtiu e a um que foi curtido
       this.belongsTo(models.User, { foreignKey: 'from_user_id', as: 'sender' });
       this.belongsTo(models.User, { foreignKey: 'to_user_id', as: 'receiver' });
+      if (models.Community) this.belongsTo(models.Community, { foreignKey: 'community_id', as: 'community', constraints: false });
     }
   };
 
@@ -18,7 +19,10 @@ module.exports = (sequelize, DataTypes) => {
     },
     from_user_id: DataTypes.UUID,
     to_user_id: DataTypes.UUID,
-    type: DataTypes.STRING // 'like' ou 'pass'
+    type: DataTypes.STRING, // 'like' ou 'pass'
+    // De onde veio a curtida ('discovery' | 'community') e, se de uma comunidade, qual.
+    source: { type: DataTypes.STRING(20), allowNull: true },
+    community_id: { type: DataTypes.INTEGER, allowNull: true },
   }, {
     sequelize,
     modelName: 'Interaction',

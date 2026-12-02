@@ -3,6 +3,8 @@ const { Match, User, Conversation } = db;
 const { Op } = require('sequelize');
 const { resolverOutroParticipante, mesclarEncontros } = require('../utils/eventos');
 const { userRoom } = require('../utils/rooms');
+const { confirmadosDosEventos, perfilResumo } = require('../services/communities');
+const { INVITE_TAG } = require('../services/messageSerializer');
 
 // Eventos de comunidade em que o usuário confirmou presença (e ainda participa).
 async function eventosDeComunidadeConfirmados(userId, periodo) {
@@ -23,9 +25,12 @@ async function eventosDeComunidadeConfirmados(userId, periodo) {
     where: { user_id: userId, status: 'active' }, attributes: ['community_id'],
   })).map((m) => m.community_id));
 
-  return presencas
+  const validas = presencas
     .filter((p) => p.event && p.event.community && ativas.has(p.event.community_id))
-    .sort((a, b) => new Date(a.event.event_date) - new Date(b.event.event_date))
+    .sort((a, b) => new Date(a.event.event_date) - new Date(b.event.event_date));
+  // Quem confirmou presença em cada evento (avatares e nomes no card).
+  const confirmados = await confirmadosDosEventos(db, validas.map((p) => p.event.id));
+  return validas
     .map(({ event: e }) => ({
       id: `comm-${e.id}`,
       titulo: e.title,
@@ -39,7 +44,52 @@ async function eventosDeComunidadeConfirmados(userId, periodo) {
       tipo: 'comunidade',
       communityId: e.community_id,
       otherUserId: null,
+      confirmedUsers: confirmados.get(e.id) || [],
+      confirmedCount: (confirmados.get(e.id) || []).length,
     }));
+}
+
+// Encontros 1:1: os dois participantes e quem já confirmou.
+//   • 'agendado' → o convite foi aceito: os dois confirmaram;
+//   • 'match' (A combinar) → se há convite pendente na conversa, quem
+//     convidou já confirmou e o outro está "aguardando resposta".
+async function participantesDosEncontros(userId, encontros) {
+  const lista = encontros.filter((e) => e.tipo === 'agendado' || e.tipo === 'match');
+  if (!lista.length) return encontros;
+  const ids = [...new Set([userId, ...lista.map((e) => e.otherUserId).filter(Boolean)])];
+  const usuarios = await User.findAll({ where: { id: ids }, attributes: ['id', 'name', 'foto_url', 'status_relacionamento', 'gender'] });
+  const perfil = new Map(usuarios.map((u) => [String(u.id), perfilResumo(u)]));
+
+  const conversas = lista.filter((e) => e.tipo === 'match' && e.matchId).map((e) => e.matchId);
+  const convites = conversas.length && db.Message
+    ? await db.Message.findAll({
+      where: { conversation_id: conversas, content: { [Op.startsWith]: INVITE_TAG } },
+      attributes: ['conversation_id', 'sender_id', 'created_at'],
+      order: [['created_at', 'DESC']],
+    })
+    : [];
+  const conviteDa = new Map();
+  for (const c of convites) if (!conviteDa.has(c.conversation_id)) conviteDa.set(c.conversation_id, c);
+
+  return encontros.map((e) => {
+    if (e.tipo !== 'agendado' && e.tipo !== 'match') return e;
+    const eu = perfil.get(String(userId)) || { id: userId, name: 'Você', avatar: null };
+    const outro = perfil.get(String(e.otherUserId)) || { id: e.otherUserId, name: e.matchName, avatar: null };
+    let confirmation = 'none';
+    if (e.tipo === 'agendado') confirmation = 'confirmed';
+    else {
+      const convite = conviteDa.get(e.matchId);
+      if (convite) confirmation = String(convite.sender_id) === String(userId) ? 'waiting_them' : 'waiting_me';
+    }
+    const euConfirmei = confirmation === 'confirmed' || confirmation === 'waiting_them';
+    const outroConfirmou = confirmation === 'confirmed' || confirmation === 'waiting_me';
+    const participants = [
+      { ...eu, is_me: true, status: euConfirmei ? 'confirmed' : 'pending' },
+      { ...outro, is_me: false, status: outroConfirmou ? 'confirmed' : 'pending' },
+    ];
+    const confirmedUsers = participants.filter((p) => p.status === 'confirmed');
+    return { ...e, otherUser: outro, participants, confirmation, confirmedUsers, confirmedCount: confirmedUsers.length };
+  });
 }
 
 const meusEncontros = async (req, res) => {
@@ -124,7 +174,10 @@ const meusEncontros = async (req, res) => {
     const eventosDeComunidade = await eventosDeComunidadeConfirmados(userId, mes && ano ? { inicio: inicioStr, fim: fimStr } : null)
       .catch((err) => { console.error('Erro ao buscar eventos de comunidade:', err.message); return []; });
 
-    return res.status(200).json([...resultado, ...eventosDeComunidade]);
+    const comParticipantes = await participantesDosEncontros(userId, resultado)
+      .catch((err) => { console.error('Erro ao montar participantes:', err.message); return resultado; });
+
+    return res.status(200).json([...comParticipantes, ...eventosDeComunidade]);
   } catch (error) { return res.status(500).json({ error: 'Erro interno ao buscar eventos.' }); }
 };
 
