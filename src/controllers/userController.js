@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const db = require('../models');
+const { fotosDoPerfil } = require('../services/publicProfile');
 
 // T021 — limite da galeria de fotos de perfil (grid de até N no mobile/web).
 const MAX_PROFILE_PHOTOS = 6;
@@ -84,7 +85,18 @@ const login = async (req, res) => {
     );
 
     return res.status(200).json({
-      user: { id: user.id, name: user.name, email: user.email, is_admin: user.is_admin },
+      // Fotos já no login: sem elas a sessão do web/app ficava sem foto
+      // (o "É um Match!" e a barra lateral caíam nas iniciais).
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        is_admin: user.is_admin,
+        foto_url: fotosDoPerfil(user.foto_url, user.photos)[0] || null,
+        photos: fotosDoPerfil(user.foto_url, user.photos),
+        avatar: fotosDoPerfil(user.foto_url, user.photos)[0] || null,
+        verificado: Boolean(user.verificado),
+      },
       token
     });
   } catch (error) {
@@ -94,7 +106,9 @@ const login = async (req, res) => {
 };
 
 const forgotPassword = async (req, res) => {
-  const { email } = req.body;
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+  // Sem e-mail: 400 (antes ia vazio ao banco e virava 500).
+  if (!email) return res.status(400).json({ error: "Informe o e-mail da conta." });
   try {
     const [userCheck] = await db.sequelize.query(
       'SELECT id FROM "Users" WHERE email = $1',
@@ -196,6 +210,64 @@ const uploadPhoto = async (req, res) => {
   }
 };
 
+// ---------------------------------------------------------------------------
+// T023 — Verificação de selfie (selo "Verificado")
+// ---------------------------------------------------------------------------
+// POST /api/users/verify-photo — recebe a selfie tirada na câmera frontal.
+// O upload roda pelo mesmo multer do Cloudinary do upload de foto
+// (upload.single('image')). Nesta versão a checagem é aprovada no próprio
+// envio (auto-approval, como definido no T023); uma fila de revisão manual
+// pode substituir o update abaixo sem mudar o contrato da rota.
+// Resposta: { message, verificado, selfie_url }
+const verificarFoto = async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: "Nenhuma selfie enviada." });
+    }
+    const selfieUrl = req.file.path || req.file.secure_url;
+    if (!selfieUrl) {
+      return res.status(500).json({ error: "Cloudinary não retornou a URL da selfie." });
+    }
+    await db.User.update({ verificado: true, selfie_url: selfieUrl }, { where: { id: req.user.id } });
+    return res.status(200).json({
+      message: "Selfie recebida e aprovada! Seu perfil agora está verificado.",
+      verificado: true,
+      selfie_url: selfieUrl,
+    });
+  } catch (error) {
+    console.error("Erro na T023 (verificacao de selfie):", error);
+    return res.status(500).json({ error: "Erro ao processar a verificação de foto." });
+  }
+};
+
+// PATCH /api/users/change-password { currentPassword, newPassword } — troca a
+// senha de quem está logado (confere a senha atual; mesma regra do cadastro).
+const alterarSenha = async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (typeof currentPassword !== 'string' || !currentPassword || typeof newPassword !== 'string') {
+    return res.status(400).json({ error: "Informe a senha atual e a nova senha." });
+  }
+  if (newPassword.length < MIN_PASSWORD_LENGTH) {
+    return res.status(400).json({ error: `A nova senha deve ter pelo menos ${MIN_PASSWORD_LENGTH} caracteres.` });
+  }
+  if (newPassword === currentPassword) {
+    return res.status(400).json({ error: "A nova senha precisa ser diferente da atual." });
+  }
+  try {
+    const user = await db.User.findByPk(req.user.id, { attributes: ['id', 'password_hash'] });
+    if (!user) return res.status(404).json({ error: "Usuário não encontrado." });
+    const confere = user.password_hash ? await bcrypt.compare(currentPassword, user.password_hash) : false;
+    // 400 (não 401): errar a senha atual não pode parecer "sessão expirada".
+    if (!confere) return res.status(400).json({ error: "A senha atual está incorreta." });
+    const hash = await bcrypt.hash(newPassword, await bcrypt.genSalt(10));
+    await db.User.update({ password_hash: hash }, { where: { id: user.id } });
+    return res.status(200).json({ message: "Senha alterada com sucesso!" });
+  } catch (error) {
+    console.error("Erro ao alterar senha:", error);
+    return res.status(500).json({ error: "Erro interno ao alterar a senha." });
+  }
+};
+
 const obterPerfil = async (req, res) => {
   try {
     const userId = req.user.id;
@@ -219,7 +291,13 @@ const atualizarPerfil = async (req, res) => {
       gender, username, language, education, cityNeighborhood } = req.body;
 
     const camposParaAtualizar = {};
-    if (name !== undefined) camposParaAtualizar.name = name;
+    // Nome é obrigatório no banco: vazio/nulo vira 400 (antes estourava 500).
+    if (name !== undefined) {
+      if (typeof name !== 'string' || !name.trim()) {
+        return res.status(400).json({ error: "O nome não pode ficar vazio." });
+      }
+      camposParaAtualizar.name = name.trim();
+    }
     // Campos de perfil adicionais (mobile). Só atualiza o que veio no corpo.
     if (gender !== undefined) camposParaAtualizar.gender = gender;
     if (username !== undefined) camposParaAtualizar.username = username;
@@ -229,7 +307,13 @@ const atualizarPerfil = async (req, res) => {
     
     if (birth_date !== undefined) {
       if (birth_date && birth_date !== 'Invalid date' && birth_date !== 'Invalid Date' && String(birth_date).trim() !== '') {
-        camposParaAtualizar.birth_date = birth_date;
+        // Data que o PostgreSQL não entende (ex.: "abc") vira 400, não 500.
+        const valor = String(birth_date).trim();
+        const data = new Date(/^\d{4}-\d{2}-\d{2}$/.test(valor) ? `${valor}T12:00:00` : valor);
+        if (Number.isNaN(data.getTime()) || data.getFullYear() < 1900 || data > new Date()) {
+          return res.status(400).json({ error: "Data de nascimento inválida." });
+        }
+        camposParaAtualizar.birth_date = valor;
       }
     }
 
@@ -283,6 +367,10 @@ const atualizarPerfil = async (req, res) => {
 
     return res.status(200).json({ message: "Perfil atualizado com sucesso!", user: userAtualizado });
   } catch (error) {
+    // Validação do banco (ex.: campo obrigatório, texto longo demais) é erro do pedido.
+    if (error && /Sequelize(Validation|DatabaseError)/.test(error.name || '') && !/connect/i.test(error.message || '')) {
+      return res.status(400).json({ error: "Dados inválidos para atualizar o perfil." });
+    }
     console.error("Erro na T025:", error);
     return res.status(500).json({ error: "Erro interno ao atualizar perfil." });
   }
@@ -417,7 +505,8 @@ const buscarPerfis = async (req, res) => {
       where,
       limit,
       offset,
-      attributes: ['id', 'name', 'birth_date', 'status_relacionamento', 'foto_url', 'photos', 'bio'],
+      // T023 — verificado alimenta o selo "Verificado" do card no Discovery.
+      attributes: ['id', 'name', 'birth_date', 'status_relacionamento', 'foto_url', 'photos', 'bio', 'verificado'],
       order: [['created_at', 'DESC']]
     });
 
@@ -550,6 +639,8 @@ const perfilDeUsuario = async (req, res) => {
 
 module.exports = {
   perfilDeUsuario,
+  verificarFoto,
+  alterarSenha,
   register,
   login,
   forgotPassword,

@@ -26,8 +26,14 @@ const viewOnce = require('../services/viewOnce');
 // multipart/form-data manda tudo como string: 'true' | '1' | 'on' → true.
 const toBool = (value) => value === true || ['true', '1', 'on'].includes(String(value).toLowerCase());
 
+// Ids de conversa e de mensagem são inteiros: qualquer outra coisa é
+// "não encontrada" (antes ia direto ao PostgreSQL e virava 500).
+const ID_RE = /^\d{1,10}$/;
+const idValido = (valor) => ID_RE.test(String(valor ?? ''));
+
 // Confirma que o usuário logado participa da conversa e devolve o outro id.
 async function resolveParticipants(conversationId, userId) {
+  if (!idValido(conversationId)) return null;
   const conversation = await Conversation.findByPk(conversationId);
   if (!conversation) return null;
   const match = await Match.findByPk(conversation.match_id);
@@ -188,6 +194,7 @@ exports.getChatMessages = async (req, res) => {
 // Devolve a URL UMA vez; depois disso, 410 para sempre.
 exports.abrirVisualizacaoUnica = async (req, res) => {
   try {
+    if (!idValido(req.params.id)) return res.status(404).json({ error: 'Mensagem não encontrada' });
     const result = await viewOnce.openViewOnce({
       db,
       io: req.app.get('socketio'),
@@ -207,6 +214,7 @@ exports.deleteMessage = async (req, res) => {
   try {
     const { id } = req.params;
     const userId = req.user.id; 
+    if (!idValido(id)) return res.status(404).json({ error: "Mensagem não encontrada" });
     const message = await Message.findByPk(id);
     if (!message) return res.status(404).json({ error: "Mensagem não encontrada" });
     if (message.sender_id !== userId) return res.status(403).json({ error: "Permissão negada" });
@@ -229,9 +237,19 @@ exports.deleteMessage = async (req, res) => {
 exports.responderConvite = async (req, res) => {
   try {
     const { id } = req.params;
-    const { resposta } = req.body; 
+    const { resposta } = req.body || {};
+    if (!idValido(id)) return res.status(404).json({ error: "Mensagem não encontrada" });
+    // Só "aceite" ou "recusado" (antes, um corpo vazio valia como recusa).
+    if (resposta !== 'aceite' && resposta !== 'recusado') {
+      return res.status(400).json({ error: "A resposta precisa ser 'aceite' ou 'recusado'." });
+    }
     const message = await Message.findByPk(id);
     if (!message) return res.status(404).json({ error: "Mensagem não encontrada" });
+    // Só um CONVITE ainda pendente pode ser respondido. Antes qualquer
+    // mensagem da outra pessoa podia ser sobrescrita por "Convite Recusado".
+    if (!String(message.content || '').startsWith(INVITE_TAG)) {
+      return res.status(409).json({ error: "Esta mensagem não é um convite pendente." });
+    }
 
     // Só quem participa da conversa responde, e nunca o próprio autor.
     const access = await resolveParticipants(message.conversation_id, req.user.id);

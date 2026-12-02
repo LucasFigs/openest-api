@@ -10,7 +10,8 @@ function resolverOutroParticipante(ev, userId) {
   return String(created) === String(userId) ? other : created;
 }
 
-// Deduplica por par de usuários: cada pessoa aparece UMA única vez.
+// Deduplica por par de usuários: cada pessoa aparece UMA única vez (convite
+// pendente x encontro aceito; o aceito vence).
 // Um encontro AGENDADO substitui o card "A combinar" (match) do mesmo par.
 // Entre dois agendados do mesmo par, vence o último da lista (a query já vem
 // ordenada por scheduled_at ASC, então o mais recente sobrescreve).

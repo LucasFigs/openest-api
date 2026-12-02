@@ -90,18 +90,15 @@ test('desistir de um encontro AGENDADO persiste e não volta no GET seguinte', a
   }
 });
 
-test('desistir de um match "A COMBINAR" persiste e não volta no GET seguinte', async () => {
+test('match sozinho NÃO vira encontro; o desistir legado (match-<id>) ainda remove o match', async () => {
   const c = await criarCenario('match');
   try {
-    const antes = await listar(c.a.id);
-    assert.equal(antes.length, 1);
-    assert.equal(antes[0].tipo, 'match', 'card sem data = "A combinar"');
+    // Antes aparecia um card "A combinar" para todo match; agora só convites reais.
+    assert.equal((await listar(c.a.id)).length, 0, 'sem encontro automático ao dar match');
 
     const res = await desistir(c.a.id, `match-${c.match.id}`);
     assert.equal(res.statusCode, 200);
-
-    const depois = await listar(c.a.id);
-    assert.equal(depois.length, 0, 'antes sumia só da tela e voltava no refresh');
+    assert.equal((await listar(c.a.id)).length, 0);
 
     const m = await q(`SELECT id FROM matches WHERE id = :id`, { id: c.match.id });
     assert.equal(m.length, 0, 'o match saiu do PostgreSQL');
@@ -135,7 +132,8 @@ test('desistir de algo inexistente responde 404 (a tela não some à toa)', asyn
     const res = await desistir(c.a.id, 'sched-99999999');
     assert.equal(res.statusCode, 404);
     // O vínculo continua lá, porque nada foi removido.
-    assert.equal((await listar(c.a.id)).length, 1);
+    const m = await q(`SELECT id FROM matches WHERE id = :id`, { id: c.match.id });
+    assert.equal(m.length, 1);
   } finally {
     await limpar(c);
   }

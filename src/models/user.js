@@ -41,6 +41,12 @@ module.exports = (sequelize) => {
       defaultValue: false
     },
     foto_url: DataTypes.STRING,
+    // T023 — verificação de selfie (selo "Verificado" no perfil e no card)
+    verificado: {
+      type: DataTypes.BOOLEAN,
+      defaultValue: false
+    },
+    selfie_url: DataTypes.STRING,
     // T021 — galeria ordenada de fotos do perfil (posição 0 = foto principal).
     // O Card de Descoberta lê esta lista na ordem em que foi salva.
     photos: {

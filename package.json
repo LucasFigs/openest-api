@@ -4,7 +4,8 @@
     "dev": "nodemon src/server.js",
     "test": "node --test \"test/unit/**/*.test.js\"",
     "test:integration": "node --test \"test/integration/**/*.test.js\"",
-    "verify:integration": "node scripts/verify-integration.js"
+    "verify:integration": "node scripts/verify-integration.js",
+    "smoke": "node scripts/smoke-api.js"
   },
   "dependencies": {
     "bcrypt": "^6.0.0",

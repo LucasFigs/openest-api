@@ -106,7 +106,7 @@ app.set("socketio", io);
 app.use("/api/users", userRoutes);
 app.use("/health", healthRoutes);
 app.use("/api", interactionRoutes);
-app.use("/api", messageRoutes);
+// (messageRoutes já está montado acima, junto das conversas: o 2º app.use nunca era alcançado.)
 
 // Autenticação + eventos do Socket.IO (T045/T048) — ver src/socket.js
 setupSocket(io);

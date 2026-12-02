@@ -42,10 +42,12 @@ const curtirPerfil = async (req, res) => {
     const r = await likes.registrarInteracao({
       db, io: req.app.get('socketio'), fromId: req.user.id, toId: req.params.usuarioId, type: 'like', source: 'discovery',
     });
+    // conversationId (só com match): o app abre o chat direto do "É um Match!".
+    const conversationId = r.isMatch ? r.conversationId || null : null;
     if (r.repetida) {
-      return res.status(200).json({ message: "Você já curtiu este perfil.", ja_curtiu: true, match: r.isMatch, data: r.isMatch || null });
+      return res.status(200).json({ message: "Você já curtiu este perfil.", ja_curtiu: true, match: r.isMatch, data: r.isMatch || null, conversationId });
     }
-    return res.status(201).json({ message: "Interação registrada!", match: r.isMatch, data: r.isMatch || null });
+    return res.status(201).json({ message: "Interação registrada!", match: r.isMatch, data: r.isMatch || null, conversationId });
   } catch (error) {
     return responderErro(res, error, "Erro ao processar curtida.");
   }
