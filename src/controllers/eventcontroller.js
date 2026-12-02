@@ -4,6 +4,44 @@ const { Op } = require('sequelize');
 const { resolverOutroParticipante, mesclarEncontros } = require('../utils/eventos');
 const { userRoom } = require('../utils/rooms');
 
+// Eventos de comunidade em que o usuário confirmou presença (e ainda participa).
+async function eventosDeComunidadeConfirmados(userId, periodo) {
+  if (!db.CommunityEventParticipant) return [];
+  const eventoWhere = periodo
+    ? { event_date: { [Op.gte]: new Date(periodo.inicio), [Op.lt]: new Date(periodo.fim) } }
+    : {};
+  const presencas = await db.CommunityEventParticipant.findAll({
+    where: { user_id: userId },
+    include: [{
+      model: db.CommunityEvent,
+      as: 'event',
+      where: eventoWhere,
+      include: [{ model: db.Community, as: 'community', attributes: ['id', 'name', 'avatar_url'] }],
+    }],
+  });
+  const ativas = new Set((await db.CommunityMember.findAll({
+    where: { user_id: userId, status: 'active' }, attributes: ['community_id'],
+  })).map((m) => m.community_id));
+
+  return presencas
+    .filter((p) => p.event && p.event.community && ativas.has(p.event.community_id))
+    .sort((a, b) => new Date(a.event.event_date) - new Date(b.event.event_date))
+    .map(({ event: e }) => ({
+      id: `comm-${e.id}`,
+      titulo: e.title,
+      data_encontro: e.event_date,
+      local: e.location || 'A combinar',
+      matchId: null,
+      matchName: e.community.name,
+      fotos: e.community.avatar_url ? [e.community.avatar_url] : [],
+      bio: e.description || '',
+      nota: e.description || '',
+      tipo: 'comunidade',
+      communityId: e.community_id,
+      otherUserId: null,
+    }));
+}
+
 const meusEncontros = async (req, res) => {
   try {
     const userId = req.user.id;
@@ -80,7 +118,13 @@ const meusEncontros = async (req, res) => {
     // 🔒 Deduplicação por par de usuários: cada pessoa aparece UMA única vez.
     // Um encontro AGENDADO substitui o card "A combinar" (match) do mesmo par.
     const resultado = mesclarEncontros(eventosDeMatch, eventosAgendados);
-    return res.status(200).json(resultado);
+
+    // Eventos de comunidade com presença confirmada entram na mesma agenda
+    // (tipo 'comunidade', id 'comm-<id>'). Não participam da deduplicação.
+    const eventosDeComunidade = await eventosDeComunidadeConfirmados(userId, mes && ano ? { inicio: inicioStr, fim: fimStr } : null)
+      .catch((err) => { console.error('Erro ao buscar eventos de comunidade:', err.message); return []; });
+
+    return res.status(200).json([...resultado, ...eventosDeComunidade]);
   } catch (error) { return res.status(500).json({ error: 'Erro interno ao buscar eventos.' }); }
 };
 
@@ -189,6 +233,18 @@ async function resolverVinculo(rawId, userId, body = {}) {
 const cancelarEvento = async (req, res) => {
   try {
     const userId = req.user.id;
+
+    // Evento de comunidade ('comm-<id>'): "Desistir" só cancela a MINHA
+    // presença — o evento continua para os outros participantes.
+    const comunidade = /^comm-(\d+)$/.exec(String(req.params.id || ''));
+    if (comunidade) {
+      const removidas = db.CommunityEventParticipant
+        ? await db.CommunityEventParticipant.destroy({ where: { event_id: Number(comunidade[1]), user_id: userId } })
+        : 0;
+      if (!removidas) return res.status(404).json({ error: 'Encontro não encontrado.' });
+      return res.status(200).json({ success: true, message: 'Presença cancelada.', tipo: 'comunidade' });
+    }
+
     const vinculo = await resolverVinculo(req.params.id, userId, req.body || {});
     if (!vinculo || !vinculo.otherUserId) {
       return res.status(404).json({ error: 'Encontro não encontrado.' });

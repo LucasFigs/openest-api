@@ -484,6 +484,18 @@ const deleteAccount = async (req, res) => {
       password_hash: 'deleted',
       status_relacionamento: 'individual'
     });
+
+    // Sai de todas as comunidades (já com o nome anonimizado). Se era o único
+    // admin, a administração passa adiante; sem ninguém, a comunidade some.
+    if (db.CommunityMember) {
+      const io = req.app && typeof req.app.get === 'function' ? req.app.get('socketio') : null;
+      const participacoes = await db.CommunityMember.findAll({ where: { user_id: userId }, attributes: ['community_id'] });
+      for (const p of participacoes) {
+        await require('../services/communities')
+          .sair({ db, io, communityId: p.community_id, userId })
+          .catch((err) => console.error('Erro ao sair da comunidade na exclusão de conta:', err.message));
+      }
+    }
     await user.destroy();
 
     return res.status(200).json({ message: 'Sua conta foi excluída e seus dados anonimizados com sucesso.' });
