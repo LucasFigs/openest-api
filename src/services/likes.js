@@ -17,12 +17,38 @@ const SOURCES = ['discovery', 'community'];
 const fotoReal = (url) => (url && !/ui-avatars\.com/i.test(url) ? url : null);
 
 class LikeError extends Error {
-  constructor(status, message) {
+  constructor(status, message, extra = {}) {
     super(message);
     this.status = status;
+    this.extra = extra; // campos a mais na resposta (ex.: nextResetAt do 429)
   }
 }
-const falha = (status, message) => { throw new LikeError(status, message); };
+const falha = (status, message, extra) => { throw new LikeError(status, message, extra); };
+
+// ── Super Match (★) ────────────────────────────────────────────────────────
+// Até 2 a cada 24h, em janela deslizante: cada Super Match "volta" 24h depois
+// de enviado. nextResetAt = quando o mais antigo da janela sai dela.
+const SUPER_LIMITE = 2;
+const SUPER_JANELA_MS = 24 * 60 * 60 * 1000;
+const MSG_LIMITE_SUPER = 'Limite de 2 Super Matches atingido. Tente novamente após o tempo de recarga.';
+
+async function cotaSuperMatch({ db, userId, agora = new Date(), transaction }) {
+  const desde = new Date(agora.getTime() - SUPER_JANELA_MS);
+  const enviados = await db.Interaction.findAll({
+    where: { from_user_id: userId, type: 'like', is_super: true, createdAt: { [Op.gte]: desde } },
+    attributes: ['createdAt'],
+    order: [['createdAt', 'ASC']],
+    transaction,
+  });
+  const used = enviados.length;
+  const maisAntigo = enviados[0]?.createdAt;
+  return {
+    limit: SUPER_LIMITE,
+    used,
+    remaining: Math.max(0, SUPER_LIMITE - used),
+    nextResetAt: used && maisAntigo ? new Date(new Date(maisAntigo).getTime() + SUPER_JANELA_MS).toISOString() : null,
+  };
+}
 
 const parDe = (a, b) => ({
   [Op.or]: [
@@ -52,15 +78,18 @@ async function comunidadeDeOrigem(db, fromId, communityId) {
 // o match acabou de nascer (para avisar depois do commit).
 async function checarMatch(db, a, b, transaction) {
   const volta = await db.Interaction.findOne({ where: { from_user_id: b, to_user_id: a, type: 'like' }, transaction });
-  if (!volta) return { isMatch: false, novo: null, conversationId: null };
+  if (!volta) return { isMatch: false, novo: null, conversationId: null, isSuperMatch: false };
+  // Super Match se QUALQUER um dos dois lados mandou ★ (quem envia ou quem recebe).
+  const ida = await db.Interaction.findOne({ where: { from_user_id: a, to_user_id: b, type: 'like' }, attributes: ['is_super'], transaction });
+  const isSuperMatch = Boolean(volta.is_super || ida?.is_super);
   const existente = await db.Match.findOne({ where: parDe(a, b), transaction });
   if (existente) {
     const conversa = await db.Conversation.findOne({ where: { match_id: existente.id }, attributes: ['id'], transaction });
-    return { isMatch: true, novo: null, matchId: existente.id, conversationId: conversa?.id || null };
+    return { isMatch: true, novo: null, matchId: existente.id, conversationId: conversa?.id || null, isSuperMatch };
   }
   const match = await db.Match.create({ user1_id: a, user2_id: b }, { transaction });
   const conversa = await db.Conversation.create({ match_id: match.id }, { transaction });
-  return { isMatch: true, novo: { matchId: match.id, conversationId: conversa.id }, matchId: match.id, conversationId: conversa.id };
+  return { isMatch: true, novo: { matchId: match.id, conversationId: conversa.id }, matchId: match.id, conversationId: conversa.id, isSuperMatch };
 }
 
 // Uma curtida recebida está PENDENTE enquanto eu não respondi a ela: não há
@@ -83,7 +112,7 @@ async function contarRecebidas(db, userId) {
   const [linha] = await db.sequelize.query(
     `SELECT COUNT(DISTINCT i.from_user_id)::int AS total
        FROM interactions i
-       JOIN "Users" u ON u.id = i.from_user_id AND COALESCE(u.is_banned, false) = false
+       JOIN "Users" u ON u.id = i.from_user_id AND COALESCE(u.is_banned, false) = false AND u.deleted_at IS NULL
       WHERE i.to_user_id = :userId AND i.type = 'like'
         AND NOT EXISTS (SELECT 1 FROM interactions r WHERE r.from_user_id = :userId AND r.to_user_id = i.from_user_id
                           AND (r.type = 'like' OR r.created_at >= i.created_at))
@@ -95,7 +124,7 @@ async function contarRecebidas(db, userId) {
 }
 
 // Aviso em tempo real para quem foi curtido (sem match ainda).
-async function avisarCurtida({ db, io, fromId, toId, source, comunidade }) {
+async function avisarCurtida({ db, io, fromId, toId, source, comunidade, isSuper = false }) {
   if (!io) return;
   try {
     const [autor, count] = await Promise.all([
@@ -107,6 +136,7 @@ async function avisarCurtida({ db, io, fromId, toId, source, comunidade }) {
       source: source || 'discovery',
       communityId: comunidade?.id || null,
       communityName: comunidade?.name || null,
+      isSuper: Boolean(isSuper),
       count,
     });
   } catch (error) {
@@ -117,33 +147,53 @@ async function avisarCurtida({ db, io, fromId, toId, source, comunidade }) {
 // Curtir ou passar. Idempotente: repetir não grava outra linha nem avisa de
 // novo — exceto quando a outra pessoa me passou depois da minha curtida:
 // curtir de novo renova a curtida (volta para o "Quem curtiu você" dela).
-async function registrarInteracao({ db, io, fromId, toId, type = 'like', source, communityId }) {
+async function registrarInteracao({ db, io, fromId, toId, type = 'like', source, communityId, isSuper = false, agora = new Date() }) {
   if (!['like', 'pass'].includes(type)) falha(400, "O tipo precisa ser 'like' ou 'pass'.");
+  const superMatch = type === 'like' && isSuper === true;
   await validarAlvo(db, fromId, toId, type === 'like' ? 'curtir' : 'passar');
   const origem = SOURCES.includes(source) ? source : (communityId ? 'community' : 'discovery');
   const comunidade = origem === 'community' ? await comunidadeDeOrigem(db, fromId, communityId) : null;
 
   const resultado = await comTravaDoPar(fromId, toId, async (transaction) => {
     const existente = await db.Interaction.findOne({ where: { from_user_id: fromId, to_user_id: toId, type }, transaction });
+    const passouDepois = existente && type === 'like'
+      ? await db.Interaction.findOne({
+        where: { from_user_id: toId, to_user_id: fromId, type: 'pass', createdAt: { [Op.gte]: existente.createdAt } },
+        transaction,
+      })
+      : null;
+
+    // ★ novo gasta cota: curtida nova, curtida comum virando ★, ou ★ de novo
+    // depois de ser passado. Repetir um ★ que já vale não gasta.
+    const superNovo = superMatch && (!existente || !existente.is_super || Boolean(passouDepois));
+    if (superNovo) {
+      // A trava acima é do PAR; ★ para pessoas diferentes rodavam em paralelo,
+      // todos viam a cota livre e gravavam (até 5 de uma vez). Esta trava é do
+      // USUÁRIO: um ★ por vez conta e grava; o próximo já vê o anterior.
+      // (Ordem fixa par → usuário em todo lugar: sem risco de deadlock.)
+      await db.sequelize.query('SELECT pg_advisory_xact_lock(hashtext(:chave))', {
+        replacements: { chave: `super:${fromId}` },
+        transaction,
+      });
+      const cota = await cotaSuperMatch({ db, userId: fromId, agora, transaction });
+      if (cota.remaining <= 0) falha(429, MSG_LIMITE_SUPER, { nextResetAt: cota.nextResetAt, superQuota: cota });
+    }
+
     let repetida = Boolean(existente);
     if (!existente) {
       await db.Interaction.create({
-        from_user_id: fromId, to_user_id: toId, type, source: origem, community_id: comunidade?.id || null,
+        from_user_id: fromId, to_user_id: toId, type, source: origem, community_id: comunidade?.id || null, is_super: superMatch,
       }, { transaction });
     } else if (type === 'pass') {
       // Passar de novo vale como resposta nova (tira a curtida mais recente da lista).
       await renovar(db, existente, { source: origem, communityId: comunidade?.id || null }, transaction);
-    } else {
-      const passouDepois = await db.Interaction.findOne({
-        where: { from_user_id: toId, to_user_id: fromId, type: 'pass', createdAt: { [Op.gte]: existente.createdAt } },
-        transaction,
-      });
-      if (passouDepois) {
-        await renovar(db, existente, { source: origem, communityId: comunidade?.id || null }, transaction);
-        repetida = false;
-      }
+    } else if (superNovo || passouDepois) {
+      // Curtida renovada (agora conta na janela de 24h e volta ao topo da lista dela).
+      if (superNovo) await db.Interaction.update({ is_super: true }, { where: { id: existente.id }, transaction });
+      await renovar(db, existente, { source: origem, communityId: comunidade?.id || null }, transaction);
+      repetida = false;
     }
-    if (type === 'pass') return { repetida, isMatch: false, novo: null };
+    if (type === 'pass') return { repetida, isMatch: false, novo: null, isSuperMatch: false };
     return { repetida, ...(await checarMatch(db, fromId, toId, transaction)) };
   });
 
@@ -152,10 +202,11 @@ async function registrarInteracao({ db, io, fromId, toId, type = 'like', source,
       notifyNewMatch({ io, matchId: resultado.novo.matchId, conversationId: resultado.novo.conversationId, likerId: fromId, likedId: toId });
     } else if (!resultado.isMatch && !resultado.repetida) {
       // Sem await: o aviso nunca atrasa nem quebra a curtida.
-      avisarCurtida({ db, io, fromId, toId, source: origem, comunidade });
+      avisarCurtida({ db, io, fromId, toId, source: origem, comunidade, isSuper: superMatch });
     }
   }
-  return { ...resultado, source: origem, community: comunidade };
+  const superQuota = superMatch ? await cotaSuperMatch({ db, userId: fromId, agora }) : undefined;
+  return { ...resultado, isSuper: superMatch, superQuota, source: origem, community: comunidade };
 }
 
 // Status da relação entre mim e outra pessoa.
@@ -262,13 +313,20 @@ async function curtidasRecebidas({ db, userId }) {
       communityId: comunidade?.id || null,
       communityName: comunidade?.name || null,
       liked_at: c.created_at || c.createdAt || null,
+      is_super: Boolean(c.is_super),
     };
   });
-  return { count: likes.length, likes };
+  // ★ Super Match primeiro (mais recentes no topo), depois as curtidas comuns.
+  const porData = (x, y) => new Date(y.liked_at || 0) - new Date(x.liked_at || 0);
+  const ordenadas = [...likes.filter((l) => l.is_super).sort(porData), ...likes.filter((l) => !l.is_super).sort(porData)];
+  return { count: ordenadas.length, superCount: ordenadas.filter((l) => l.is_super).length, likes: ordenadas };
 }
 
 module.exports = {
   LikeError,
+  SUPER_LIMITE,
+  SUPER_JANELA_MS,
+  cotaSuperMatch,
   registrarInteracao,
   relacaoCom,
   perfilComRelacao,

@@ -86,6 +86,7 @@ async function convitesPendentes(userId, periodo) {
     if (periodo && dataValida && (quando < new Date(periodo.inicio) || quando >= new Date(periodo.fim))) return null;
     const outroId = String(outroDa.get(msg.conversation_id));
     const outro = porId.get(outroId);
+    if (!outro) return null; // conta excluída do outro lado
     const nome = outro?.name || 'Usuário';
     return {
       id: `convite-${msg.id}`,
@@ -178,6 +179,7 @@ const meusEncontros = async (req, res) => {
         // o criador do convite vê o convidado; o convidado vê o criador.
         const outroUserId = resolverOutroParticipante(e, userId);
         const outroUser = await User.findByPk(outroUserId, { attributes: ['id', 'name', 'foto_url', 'bio'] });
+        if (!outroUser) return null; // conta excluída do outro lado
         return {
           id: `sched-${e.id}`, titulo: e.titulo || `Encontro com ${outroUser?.name || 'Usuário'}`,
           data_encontro: e.scheduled_at, local: e.local || 'A combinar', matchId: e.conversation_id || null,
@@ -190,7 +192,7 @@ const meusEncontros = async (req, res) => {
 
     // 🔒 Deduplicação por par de usuários: cada pessoa aparece UMA única vez.
     // Um encontro AGENDADO (convite aceito) substitui o convite pendente do par.
-    const resultado = mesclarEncontros(convites, eventosAgendados);
+    const resultado = mesclarEncontros(convites, eventosAgendados.filter(Boolean));
 
     // Eventos de comunidade com presença confirmada entram na mesma agenda
     // (tipo 'comunidade', id 'comm-<id>'). Não participam da deduplicação.

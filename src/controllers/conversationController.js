@@ -93,6 +93,11 @@ exports.listConversations = async (req, res) => {
       };
     }));
 
+    // Conta excluída (soft delete) do outro lado: não mostra conversa fantasma.
+    for (let i = formatted.length - 1; i >= 0; i--) {
+      if (!formatted[i].other_user) formatted.splice(i, 1);
+    }
+
     // Mais recente primeiro (como o WhatsApp).
     formatted.sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
 

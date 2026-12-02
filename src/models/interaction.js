@@ -23,6 +23,8 @@ module.exports = (sequelize, DataTypes) => {
     // De onde veio a curtida ('discovery' | 'community') e, se de uma comunidade, qual.
     source: { type: DataTypes.STRING(20), allowNull: true },
     community_id: { type: DataTypes.INTEGER, allowNull: true },
+    // Super Match (★): cota de 2 a cada 24h e topo de "Quem curtiu você".
+    is_super: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
   }, {
     sequelize,
     modelName: 'Interaction',

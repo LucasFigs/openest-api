@@ -30,7 +30,7 @@ const likes = require('../services/likes');
 
 const responderErro = (res, error, mensagemPadrao) => {
   if (error instanceof likes.LikeError) {
-    return res.status(error.status).json({ message: error.message, error: error.message });
+    return res.status(error.status).json({ message: error.message, error: error.message, ...(error.extra || {}) });
   }
   console.error(error);
   return res.status(500).json({ error: mensagemPadrao });
@@ -53,25 +53,41 @@ const curtirPerfil = async (req, res) => {
   }
 };
 
-// POST /api/interactions { targetUserId, type: 'like'|'pass', source, communityId }
+// POST /api/interactions { targetUserId, type: 'like'|'pass'|'super_like', isSuper, source, communityId }
+// Super Match (★): isSuper: true (ou type 'super_like'). Máximo 2 a cada 24h → 429.
 const interagir = async (req, res) => {
-  const { targetUserId, type = 'like', source, communityId } = req.body || {};
+  const { targetUserId, source, communityId } = req.body || {};
+  const tipoPedido = (req.body || {}).type || 'like';
+  const isSuper = tipoPedido === 'super_like' || req.body?.isSuper === true;
+  const type = tipoPedido === 'super_like' ? 'like' : tipoPedido;
   try {
     const r = await likes.registrarInteracao({
-      db, io: req.app.get('socketio'), fromId: req.user.id, toId: targetUserId, type, source, communityId,
+      db, io: req.app.get('socketio'), fromId: req.user.id, toId: targetUserId, type, source, communityId, isSuper,
     });
     if (type === 'pass') return res.status(r.repetida ? 200 : 201).json({ matched: false, status: 'passed' });
+    const extra = r.isSuper ? { isSuper: true, superQuota: r.superQuota } : {};
     if (r.isMatch) {
       return res.status(r.repetida ? 200 : 201).json({
         matched: true,
         status: 'matched',
-        match: { id: r.matchId, conversationId: r.conversationId },
+        match: { id: r.matchId, conversationId: r.conversationId, isSuperMatch: Boolean(r.isSuperMatch) },
         conversationId: r.conversationId,
+        isSuperMatch: Boolean(r.isSuperMatch),
+        ...extra,
       });
     }
-    return res.status(r.repetida ? 200 : 201).json({ matched: false, status: 'liked_by_me' });
+    return res.status(r.repetida ? 200 : 201).json({ matched: false, status: 'liked_by_me', ...extra });
   } catch (error) {
     return responderErro(res, error, "Erro ao registrar a interação.");
+  }
+};
+
+// GET /api/interactions/super-like-quota — { limit: 2, used, remaining, nextResetAt }.
+const cotaSuper = async (req, res) => {
+  try {
+    return res.status(200).json(await likes.cotaSuperMatch({ db, userId: req.user.id }));
+  } catch (error) {
+    return responderErro(res, error, "Erro ao consultar os Super Matches.");
   }
 };
 
@@ -185,4 +201,4 @@ const desfazerInteracao = async (req, res) => {
   }
 };
 
-module.exports = { curtirPerfil, passarPerfil, desfazerInteracao, interagir, recebidas };
+module.exports = { curtirPerfil, passarPerfil, desfazerInteracao, interagir, recebidas, cotaSuper };

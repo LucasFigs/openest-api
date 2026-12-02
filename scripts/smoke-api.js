@@ -319,6 +319,91 @@ async function bateria() {
   check(r.status === 401, 'senha antiga não entra mais', resumo(r));
 }
 
+// ── 8. Super Match (★) pelo HTTP real ────────────────────────────────────
+async function bateriaSuperMatch() {
+  const eu = await registrar('SuperEu');
+  const alvos = await Promise.all(['S1', 'S2', 'S3', 'S4'].map(registrar));
+  const s1 = await socketDe(alvos[0].token); sockets.push(s1);
+
+  let r = await req('GET', '/api/interactions/super-like-quota', { token: eu.token });
+  check(r.status === 200 && r.json?.limit === 2 && r.json?.remaining === 2 && r.json?.nextResetAt === null, 'super-like-quota começa em 2/2', resumo(r));
+
+  const aviso = esperar(s1, 'new_like_received', (d) => d?.fromUser?.id === eu.id);
+  // 4 ★ ao mesmo tempo pelo HTTP: só 2 passam (trava por usuário).
+  const respostas = await Promise.all(alvos.map((a) => req('POST', '/api/interactions', { token: eu.token, body: { targetUserId: a.id, isSuper: true } })));
+  const status = respostas.map((x) => x.status).sort();
+  check(JSON.stringify(status) === JSON.stringify([201, 201, 429, 429]), '4 ★ simultâneos pelo HTTP → só 2 passam', status.join(','));
+  const bloqueado = respostas.find((x) => x.status === 429);
+  check(bloqueado?.json?.error === 'Limite de 2 Super Matches atingido. Tente novamente após o tempo de recarga.' && bloqueado?.json?.nextResetAt, '429 traz a mensagem e nextResetAt', resumo(bloqueado || {}));
+  const quemRecebeu = respostas.findIndex((x) => x.status === 201);
+  void quemRecebeu;
+
+  r = await req('GET', '/api/interactions/super-like-quota', { token: eu.token });
+  check(r.json?.used === 2 && r.json?.remaining === 0 && r.json?.nextResetAt, 'cota fica 0/2 com a hora de recarga', resumo(r));
+
+  // O S1 só recebe o aviso se o ★ dele foi um dos aceitos.
+  const aceitos = alvos.filter((_, i) => respostas[i].status === 201).map((a) => a.id);
+  if (aceitos.includes(alvos[0].id)) {
+    const dados = await aviso;
+    check(dados?.isSuper === true, 'socket new_like_received chega com isSuper: true', JSON.stringify(dados));
+  }
+
+  // "Quem curtiu você" de quem recebeu: ★ antes da curtida comum.
+  const recebeu = alvos.find((a) => aceitos.includes(a.id));
+  const comum = await registrar('Comum');
+  await req('POST', '/api/interactions', { token: comum.token, body: { targetUserId: recebeu.id } });
+  r = await req('GET', '/api/interactions/received', { token: recebeu.token });
+  const lista = r.json?.likes || [];
+  check(lista[0]?.id === eu.id && lista[0]?.is_super === true && lista.some((l) => l.id === comum.id && l.is_super === false), '"Quem curtiu você": ★ no topo e is_super em cada item', resumo(r));
+
+  // Curtir de volta → isSuperMatch; e o login traz as fotos para a sessão.
+  r = await req('POST', '/api/interactions', { token: recebeu.token, body: { targetUserId: eu.id } });
+  check(r.json?.matched === true && r.json?.isSuperMatch === true, 'Match vindo de ★ → isSuperMatch: true', resumo(r));
+  r = await req('POST', '/api/users/login', { body: { email: eu.email, password: SENHA } });
+  check(r.status === 200 && 'foto_url' in (r.json?.user || {}) && Array.isArray(r.json?.user?.photos) && 'avatar' in (r.json?.user || {}), 'login devolve foto_url, photos e avatar', resumo(r));
+}
+
+// ── 9. Quando a outra pessoa exclui a conta ───────────────────────────────
+async function bateriaContaExcluida() {
+  const fica = await registrar('Fica');
+  const sai = await registrar('Sai');
+  await req('POST', '/api/interactions', { token: fica.token, body: { targetUserId: sai.id } });
+  let r = await req('POST', '/api/interactions', { token: sai.token, body: { targetUserId: fica.id } });
+  const conversa = r.json?.conversationId;
+  await req('POST', '/api/mensagens', { token: sai.token, body: { conversation_id: conversa, content: 'tchau (smoke)' } });
+  await req('POST', '/api/mensagens', {
+    token: sai.token,
+    body: { conversation_id: conversa, content: `[CONVITE_EVENTO]${JSON.stringify({ titulo: 'Café', scheduled_at: new Date(Date.now() + 86400000).toISOString() })}` },
+  });
+  const terceiro = await registrar('Terceiro');
+  await req('POST', '/api/interactions', { token: terceiro.token, body: { targetUserId: fica.id, isSuper: true } });
+
+  r = await req('DELETE', '/api/users/conta', { token: sai.token });
+  check(r.status === 200 || r.status === 204, 'excluir a conta (DELETE /users/conta)', resumo(r));
+  r = await req('DELETE', '/api/users/conta', { token: terceiro.token });
+
+  for (const [rotulo, metodo, caminho] of [
+    ['lista de conversas', 'GET', '/api/conversas'],
+    ['Encontros', 'GET', '/api/events/meus-encontros'],
+    ['Quem curtiu você', 'GET', '/api/interactions/received'],
+    ['histórico da conversa', 'GET', `/api/${conversa}/mensagens`],
+    ['perfil da conversa', 'GET', `/api/conversas/${conversa}/perfil`],
+    ['perfil de quem saiu', 'GET', `/api/users/${sai.id}`],
+    ['Descobrir', 'GET', '/api/users/buscar'],
+  ]) {
+    r = await req(metodo, caminho, { token: fica.token });
+    check(r.status < 500, `depois da exclusão, ${rotulo} não quebra (sem 5xx)`, resumo(r));
+  }
+  r = await req('GET', '/api/interactions/received', { token: fica.token });
+  check((r.json?.likes || []).length === 0 && r.json?.count === 0, 'curtida de quem excluiu a conta some de "Quem curtiu você"', resumo(r));
+  r = await req('GET', `/api/users/${sai.id}`, { token: fica.token });
+  check(r.status === 404, 'perfil de quem excluiu a conta → 404', resumo(r));
+  r = await req('GET', '/api/conversas', { token: fica.token });
+  check(!JSON.stringify(r.json || []).includes(sai.id), 'conversa com quem excluiu a conta sai da lista', resumo(r));
+  r = await req('GET', '/api/events/meus-encontros', { token: fica.token });
+  check(!(r.json || []).some((e) => e.otherUserId === sai.id), 'convite de quem excluiu a conta sai de Encontros', resumo(r));
+}
+
 async function limpar() {
   sockets.forEach((s) => s.disconnect());
   if (!criados.length) return;
@@ -346,6 +431,8 @@ async function limpar() {
   let codigo = 0;
   try {
     await bateria();
+    await bateriaSuperMatch();
+    await bateriaContaExcluida();
   } catch (error) {
     check(false, 'bateria interrompida', error.message);
   } finally {

@@ -10,6 +10,8 @@ router.post('/passar/:usuarioId', authMiddleware, interactionController.passarPe
 // Curtir/passar com origem (comunidade ou Descobrir) e "Quem curtiu você".
 router.post('/interactions', authMiddleware, interactionController.interagir);
 router.get('/interactions/received', authMiddleware, interactionController.recebidas);
+// Super Match (★): quantos ainda restam nas últimas 24h.
+router.get('/interactions/super-like-quota', authMiddleware, interactionController.cotaSuper);
 
 // ✅ T034 — Desfazer (undo) da última interação com um perfil.
 // DELETE /api/desfazer/:usuarioId — remove o último like/pass registrado
