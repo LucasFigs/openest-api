@@ -22,19 +22,9 @@ const validarAlvo = async (from_user_id, to_user_id, { acao }) => {
   return null;
 };
 
-// Serializa tudo o que acontece entre DOIS usuários (curtir, passar, criar
-// match) numa transação com trava do Postgres para o par. Sem isso, toques
-// duplos gravavam várias linhas iguais e duas curtidas simultâneas (A→B e
-// B→A) criavam DOIS matches e DUAS conversas.
-const comTravaDoPar = (userA, userB, fn) =>
-  db.sequelize.transaction(async (transaction) => {
-    const chave = [String(userA), String(userB)].sort().join(':');
-    await db.sequelize.query('SELECT pg_advisory_xact_lock(hashtext(:chave))', {
-      replacements: { chave },
-      transaction,
-    });
-    return fn(transaction);
-  });
+// Trava do par (curtir, passar, criar/desfazer match): ver services/pairLock.
+// A mesma trava é usada ao desfazer o match pela conversa.
+const { comTravaDoPar } = require('../services/pairLock');
 
 // Match entre userA e userB, se a curtida for recíproca. Roda dentro da trava
 // do par. Devolve { isMatch, novo } — `novo` traz o match/conversa recém-criados
