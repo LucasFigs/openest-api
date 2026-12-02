@@ -57,6 +57,9 @@ db.Match = require('./match')(sequelize, Sequelize);
 db.Conversation = require('./conversation')(sequelize, Sequelize);
 db.Message = require('./message')(sequelize, Sequelize);
 db.PushToken = require('./pushToken')(sequelize, Sequelize); // T048 — tokens de push do mobile
+// Denúncias de perfil. Sem este registro, `Report` era undefined no
+// reportController e toda denúncia (mobile e web) respondia 500.
+db.Report = require('./report')(sequelize, Sequelize);
 
 // 4º PASSO: Executar as associações (ligar as tabelas umas às outras)
 Object.keys(db).forEach(modelName => {
